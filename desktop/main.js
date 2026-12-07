@@ -27,7 +27,8 @@ async function createWindow() {
     icon: path.join(__dirname, '..', 'public', 'icon.png'),
     webPreferences: { nodeIntegration: false, contextIsolation: true, spellcheck: false }
   });
-  win.once('ready-to-show', () => win.show());
+  // 启动即最大化（保留标题栏）；点标题栏的向下还原才会回到 1180x800 的普通窗口
+  win.once('ready-to-show', () => { win.maximize(); win.show(); });
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/.test(url)) shell.openExternal(url);
     return { action: 'deny' };
