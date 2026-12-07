@@ -1,4 +1,4 @@
-/* ChasteStorage v0.19 — 原生前端 */
+/* ChasteStorage v0.22 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -114,6 +114,7 @@ async function loadHome() {
 async function render() {
   const v = state.view;
   const content = $('#content');
+  if (v !== 'settings' && hotkeyCapture) hotkeyCapture = false; // 离开设置页取消录入
   if (v !== 'reader') closeReader();
   if (v === 'recycle' && state.selectMode) { state.selectMode = false; state.selected.clear(); }
   try {
@@ -775,6 +776,57 @@ document.addEventListener('mousedown', e => {
 document.addEventListener('mousemove', e => { if (cpDrag) updateFromPicker(e); });
 document.addEventListener('mouseup', () => { cpDrag = null; });
 
+/* ---------------- 自动阅读快捷键 ---------------- */
+const DEFAULT_AUTO_HOTKEY = 'Ctrl+Shift+KeyA';
+const HOTKEY_NAMES = { Space: '空格', Enter: '回车', Escape: 'Esc', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓',
+  PageUp: 'PageUp', PageDown: 'PageDown', Home: 'Home', End: 'End', Backspace: '退格', Tab: 'Tab',
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Backquote: '`' };
+let hotkeyCapture = false;
+function currentHotkey() {
+  const h = state.boot?.settings?.autoReadHotkey;
+  return typeof h === 'string' ? h : DEFAULT_AUTO_HOTKEY;
+}
+/** 组合以 e.code 记录（不受输入法/键盘布局影响），例如 Ctrl+Shift+KeyA。 */
+function comboFromEvent(e) {
+  const code = e.code || '';
+  if (!code || /^(Control|Alt|Shift|Meta)(Left|Right)?$/.test(code) || ['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return '';
+  const mods = [];
+  if (e.ctrlKey) mods.push('Ctrl');
+  if (e.altKey) mods.push('Alt');
+  if (e.shiftKey) mods.push('Shift');
+  if (e.metaKey) mods.push('Meta');
+  return [...mods, code].join('+');
+}
+function isHotkeyEvent(e, combo) { return !!combo && comboFromEvent(e) === combo; }
+function hotkeyLabel(combo) {
+  if (!combo) return '未设置';
+  return combo.split('+').map(x => HOTKEY_NAMES[x] || x.replace(/^Key([A-Z])$/, '$1').replace(/^Digit(\d)$/, '$1').replace(/^Numpad/, '小键盘 ')).join(' + ');
+}
+function renderHotkeySetting() {
+  const b = $('#setHotkey'); if (!b) return;
+  b.textContent = hotkeyCapture ? '请按下组合键…' : hotkeyLabel(currentHotkey());
+  b.classList.toggle('primary', hotkeyCapture);
+  b.classList.toggle('capturing', hotkeyCapture);
+  const tip = $('#hotkeyTip'); if (tip) tip.textContent = hotkeyCapture ? '按 Esc 取消录入' : `当前：${hotkeyLabel(currentHotkey())}`;
+}
+async function saveAutoHotkey(combo) {
+  try {
+    const r = await api('/api/settings', { method: 'POST', body: { autoReadHotkey: combo } });
+    state.boot.settings.autoReadHotkey = r.settings.autoReadHotkey;
+    renderHotkeySetting();
+    toast(combo ? `自动阅读快捷键已设为 ${hotkeyLabel(combo)}` : '已清除自动阅读快捷键');
+  } catch (e) { toast(e.message); }
+}
+document.addEventListener('keydown', e => {
+  if (!hotkeyCapture) return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.key === 'Escape' || e.code === 'Escape') { hotkeyCapture = false; renderHotkeySetting(); return toast('已取消录入'); }
+  const combo = comboFromEvent(e);
+  if (!combo) return; // 只按修饰键时继续等待
+  hotkeyCapture = false;
+  saveAutoHotkey(combo);
+}, true);
+
 /* ---------------- 设置 / 标签 / 排序 ---------------- */
 function viewSettings() {
   const s = state.boot.settings, dh = habitById(s.defaultHabitId);
@@ -789,6 +841,15 @@ function viewSettings() {
     <div class="habit-opts">${HABIT_PAGES.map(([id, , name]) => `<button class="habit-opt ${String(dh.pages) === id ? 'active' : ''}" data-defaulthabitpages="${id}">${name}</button>`).join('')}</div>
     <div class="hint" style="margin:0;font-weight:600;color:#555">阅读方向</div>
     <div class="habit-opts">${HABIT_DIRS.map(([id, name]) => `<button class="habit-opt ${dh.direction === id ? 'active' : ''}" data-defaulthabitdir="${id}">${name}</button>`).join('')}</div>
+  </div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>自动阅读</h2>
+    <div class="form-row"><label>进入快捷键</label>
+      <button class="btn small ${hotkeyCapture ? 'primary capturing' : ''}" id="setHotkey">${esc(hotkeyCapture ? '请按下组合键…' : hotkeyLabel(currentHotkey()))}</button>
+      <button class="btn small" id="hotkeyDefault">恢复默认</button>
+      <button class="btn small" id="hotkeyClear">清除</button>
+      <span class="hint" id="hotkeyTip" style="margin:0">当前：${esc(hotkeyLabel(currentHotkey()))}</span></div>
+    <div class="hint" style="margin:0">点击左侧按钮后按下任意按键或组合键即可录入（按 Esc 取消）。阅读器中按该键进入自动阅读；自动阅读时进行任何操作都会退出该模式。</div>
   </div>
   <div class="detail-sep"></div>
   <div class="section"><h2>阅读背景颜色</h2>
@@ -812,7 +873,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.19 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.22 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -849,10 +910,16 @@ function updateAutoBtn() {
   b.textContent = autoRead.on ? `自动阅读 ${autoRead.left}s` : '自动阅读';
   b.classList.toggle('active', autoRead.on);
 }
-function stopAutoRead(msg) {
-  const wasOn = autoRead.on;
+/** 只停止计时并同步开关文案，不重建菜单（用于菜单内部操作）。 */
+function haltAutoRead(msg) {
   clearInterval(autoRead.timer); autoRead.timer = null; autoRead.on = false; autoRead.left = 0;
   updateAutoBtn();
+  const t = $('#rAutoToggle'); if (t) { t.textContent = '开启自动阅读'; t.classList.remove('active'); }
+  if (msg) toast(msg);
+}
+function stopAutoRead(msg) {
+  const wasOn = autoRead.on;
+  haltAutoRead();
   if (wasOn && document.querySelector('.auto-menu') && $('#rAuto')) openReaderAutoMenu($('#rAuto'));
   if (msg) toast(msg);
 }
@@ -869,8 +936,8 @@ function startAutoRead() {
     updateAutoBtn();
   }, 1000);
 }
-/** 手动翻页后重新开始计时，避免刚翻完立刻又自动翻。 */
-function resetAutoRead() { if (autoRead.on) { autoRead.left = autoInterval(); updateAutoBtn(); } }
+/** 非自动触发的翻页视作用户操作，直接退出自动阅读。 */
+function interruptAutoRead() { if (autoRead.on) haltAutoRead('已进行其他操作，自动阅读已停止'); }
 async function setAutoInterval(n, btn) {
   const raw = Number(n);
   if (String(n).trim() === '' || !Number.isFinite(raw) || raw < AUTO_MIN || raw > AUTO_MAX) {
@@ -898,7 +965,7 @@ function openReaderAutoMenu(btn) {
     <div class="iv-grid">${AUTO_STEPS.map(n => `<button data-autointerval="${n}" class="${cur === n ? 'active' : ''}">${n}s</button>`).join('')}</div>
     <div class="menu-label">自定义间隔（可输入 ${AUTO_MIN}–${AUTO_MAX} 秒）</div>
     <div class="iv-custom"><input id="rAutoCustom" type="number" min="${AUTO_MIN}" max="${AUTO_MAX}" step="1" value="${cur}" placeholder="秒数" title="自定义秒数"><button id="rAutoApply">应用</button></div>
-    <div class="menu-hint">到最后一页会自动停止</div>`;
+    <div class="menu-hint">任意操作都会退出自动阅读${currentHotkey() ? ' · 快捷键 ' + esc(hotkeyLabel(currentHotkey())) : ''}<br>到最后一页会自动停止</div>`;
   placeReaderMenu(m, btn);
 }
 function habitDirHint(dir) {
@@ -924,7 +991,7 @@ async function openReader(id, page = 0) {
   reader = { comic: c, index: 0 };
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
-    <span class="rspacer"></span><span id="rCount"></span><button id="rHabit">习惯</button><button id="rAuto">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
+    <span class="rspacer"></span><span id="rCount"></span><button id="rHabit">习惯</button><button id="rAuto" title="${esc(currentHotkey() ? '自动阅读快捷键：' + hotkeyLabel(currentHotkey()) : '可在设置里配置自动阅读快捷键')}">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
     <div class="reader-stage" id="rStage"></div>
     <div class="reader-foot"><span id="rFootHint"></span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
   $('#rBack').onclick = closeReader;
@@ -1014,7 +1081,7 @@ function show(i, fromAuto = false) {
   for (let k = reader.index + step; k < Math.min(urls.length, reader.index + step * 2); k++) { const x = new Image(); x.src = urls[k]; }
   for (let k = Math.max(0, reader.index - step); k < reader.index; k++) { const x = new Image(); x.src = urls[k]; }
   api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page: reader.index } }).catch(() => {});
-  if (!fromAuto) resetAutoRead();
+  if (!fromAuto) interruptAutoRead();
 }
 function flip(d) { if (reader) show(reader.index + d * habitStep()); }
 function closeReader() {
@@ -1024,6 +1091,18 @@ function closeReader() {
 }
 
 /* ---------------- events ---------------- */
+/** 自动阅读期间任何用户输入都会退出该模式；快捷键由专门的处理器接管。 */
+function onAnyUserAction(e) {
+  if (!autoRead.on || !reader) return;
+  if (e.type === 'keydown' && isHotkeyEvent(e, currentHotkey())) return;
+  const msg = '已进行其他操作，自动阅读已停止';
+  // 开关按钮自行负责启停，否则捕获阶段先停掉后 click 会把它重新开启
+  if (e.target instanceof Element && e.target.closest('#rAutoToggle')) return;
+  // 菜单内部用 halt，避免捕获阶段重建菜单导致随后的 click 丢失
+  if (e.target instanceof Element && e.target.closest('#rAuto,.auto-menu')) haltAutoRead(msg);
+  else stopAutoRead(msg);
+}
+['mousedown', 'touchstart', 'wheel', 'contextmenu', 'keydown'].forEach(t => document.addEventListener(t, onAnyUserAction, true));
 document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
@@ -1153,6 +1232,9 @@ document.addEventListener('click', async e => {
   if (btn.id === 'sameTag') return go('tag', { tag: state.detail.tags[0] });
   if (btn.id === 'importMeta') return importMeta();
   if (btn.id === 'saveName') { await api('/api/user', { method: 'POST', body: { name: $('#setName').value.trim() || '本地用户' } }); await bootstrap(); return toast('已保存'); }
+  if (btn.id === 'setHotkey') { hotkeyCapture = true; return renderHotkeySetting(); }
+  if (btn.id === 'hotkeyDefault') { hotkeyCapture = false; return saveAutoHotkey(DEFAULT_AUTO_HOTKEY); }
+  if (btn.id === 'hotkeyClear') { hotkeyCapture = false; return saveAutoHotkey(''); }
   if (btn.id === 'saveSettings') {
     await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim(), perRow: Number($('#setPerRow').value) } });
     await bootstrap(); return toast('设置已保存');
@@ -1203,6 +1285,15 @@ document.addEventListener('keydown', e => {
   }
   if (reader) {
     if (e.target instanceof Element && e.target.closest('input')) return;
+    if (isHotkeyEvent(e, currentHotkey())) {
+      e.preventDefault();
+      if (!e.repeat) {
+        const was = autoRead.on;
+        startAutoRead();
+        toast(was ? '自动阅读已重新开始' : `自动阅读已开启，每 ${autoInterval()} 秒翻一页`);
+      }
+      return;
+    }
     if (e.key === 'Escape') return closeReader();
     const dir = habit().direction, key = e.key;
     const next = dir === 'rtl' ? ['ArrowLeft', 'PageUp', ' ']
