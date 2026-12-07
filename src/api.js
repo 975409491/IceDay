@@ -8,6 +8,7 @@ const { comicFromEntry, applyMetadata, enrich, parseMetadataHtml } = require('./
 const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, naturalCompare } = require('./util');
 const { recycleIds, listRecycle, restoreIds, purgeIds, DELETE_DIR } = require('./recycle');
 const { HABITS, HABIT_IDS } = require('./habits');
+const { recommend } = require('./recommend');
 
 const previewRoots = new Set();
 
@@ -202,6 +203,21 @@ async function handle(req, res, u) {
     }
     if (titles.length) store.save();
     return sendJson(res, 200, { moved: titles.length, titles, failed, collectionId: col.id });
+  }
+
+  const rec = p.match(/^\/api\/comics\/([^/]+)\/recommendations$/);
+  if (rec && method === 'GET') {
+    const c = store.comic(decodeURIComponent(rec[1]));
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    const matches = recommend(c, store.comics);
+    const limit = Math.max(1, Math.min(200, Number(u.searchParams.get('limit')) || 100));
+    return sendJson(res, 200, {
+      total: matches.length,
+      items: matches.slice(0, limit).map(m => ({
+        ...publicComic(m.comic), sharedCount: m.sharedCount, sharedTags: m.sharedTags,
+        similarity: Number(m.similarity.toFixed(4))
+      }))
+    });
   }
 
   const detail = p.match(/^\/api\/comics\/([^/]+)$/);
