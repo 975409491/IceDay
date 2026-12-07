@@ -1,7 +1,8 @@
-/* ChasteStorage v0.13 — 原生前端 */
+/* ChasteStorage v0.24 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
+const pathName = p => String(p || '').split(/[\\/]/).filter(Boolean).pop() || '';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const api = async (url, opts = {}) => {
   const r = await fetch(url, {
@@ -23,14 +24,17 @@ const ic = {
   lib: '<svg viewBox="0 0 24 24"><path d="M4 4h5v16H4zM10 4h4v16h-4zM15.5 5l4.5 15h-3l-4-14z"/></svg>',
   fav: '<svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>',
   user: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
-  folder: '<svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>'
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>',
+  folder: '<svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>',
+  bookmark: '<svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>'
 };
 
 const state = {
-  view: 'home', tag: '', comicId: '', q: '', sort: 'added',
-  boot: null, home: null, comics: [], total: 0, detail: null, profile: null,
-  showAllTags: false, sidebar: false,
-  selectMode: false, selected: new Set(), randomRefresh: false, randomPoolIds: null
+  view: 'home', tag: '', comicId: '', q: '', sort: 'added', folderPath: '', collectionId: '',
+  boot: null, home: null, comics: [], total: 0, detail: null, profile: null, recycle: null, bookmarks: null,
+  showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
+  selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
+  moveTarget: 'default'
 };
 
 /* ---------------- bootstrap / navigation ---------------- */
@@ -43,32 +47,49 @@ async function bootstrap() {
 }
 function applyHash() {
   const [v, arg] = location.hash.replace(/^#/, '').split('/');
-  if (!['home', 'library', 'favorites', 'profile', 'settings', 'tag', 'detail'].includes(v)) return;
-  Object.assign(state, { view: v, comicId: '', tag: '' });
+  if (!['home', 'library', 'favorites', 'bookmarks', 'profile', 'settings', 'tag', 'detail', 'recycle', 'folder', 'collection'].includes(v)) return;
+  Object.assign(state, { view: v, comicId: '', tag: '', folderPath: '', collectionId: '' });
   if (v === 'tag') state.tag = decodeURIComponent(arg || '');
   if (v === 'detail') state.comicId = arg || '';
+  if (v === 'folder') state.folderPath = decodeURIComponent(arg || '');
+  if (v === 'collection') state.collectionId = arg || '';
 }
 function updateHash() {
   const v = state.view;
-  const h = v === 'tag' ? '#tag/' + encodeURIComponent(state.tag)
-    : v === 'detail' ? '#detail/' + state.comicId : '#' + v;
+  const h = ['tag', 'detail', 'folder', 'collection'].includes(v)
+    ? '#' + v + '/' + encodeURIComponent(v === 'tag' ? state.tag : v === 'detail' ? state.comicId : v === 'folder' ? state.folderPath : state.collectionId)
+    : '#' + v;
   if (location.hash !== h) history.replaceState(null, '', h);
 }
 function go(view, extra = {}) {
-  Object.assign(state, { view, comicId: '', tag: '', ...extra });
+  Object.assign(state, { view, comicId: '', tag: '', folderPath: '', collectionId: '', ...extra });
   $('#overlay').hidden = true;
   updateHash(); renderNav(); render();
 }
 function renderNav() {
-  const b = state.boot || { stats: {} };
-  const items = [
-    ['home', '首页', ic.home, ''],
-    ['library', '本地库', ic.lib, b.stats.comics || 0],
-    ['favorites', '收藏夹', ic.fav, b.stats.favorites || 0],
-    ['profile', '个人中心', ic.user, '']
-  ];
-  $('#navMain').innerHTML = items.map(([v, label, icon, count]) =>
-    `<button class="nav-item ${state.view === v ? 'active' : ''}" data-view="${v}">${icon}<span>${label}</span>${count ? `<span class="badge">${count}</span>` : ''}</button>`).join('');
+  const b = state.boot || { stats: {}, folders: [], collections: [] };
+  const folders = b.folders || [], collections = b.collections || [];
+  const big = (v, label, icon, count, extra = '') => {
+    const group = (v === 'library' || v === 'favorites') ? v : '';
+    return `<div class="nav-row"><button class="nav-item" data-view="${v}">${icon}<span>${label}</span>${count ? `<span class="badge">${count}</span>` : ''}</button>` +
+      (group ? `<button class="nav-expand ${state.expanded[group] ? 'open' : ''}" data-expand="${group}" title="展开/收起">›</button>` : '') +
+      extra + '</div>';
+  };
+  const subs = (group, html) => state.expanded[group] ? `<div class="nav-subs nav-subs-${group}">${html}</div>` : '';
+  const folderItems = folders.length ? folders.map(f =>
+    `<button class="nav-item nav-sub ${state.view === 'folder' && state.folderPath === f.path ? 'active' : ''}" data-folder="${esc(f.path)}" title="${esc(f.path)}">${ic.folder}<span>${esc(f.name)}</span><span class="badge">${f.count}</span></button>`).join('')
+    : '<div class="nav-empty">尚未添加书库</div>';
+  const collItems = collections.map(c =>
+    `<button class="nav-item nav-sub ${state.view === 'collection' && state.collectionId === c.id ? 'active' : ''}" data-collection="${esc(c.id)}">${ic.fav}<span>${esc(c.name)}</span><span class="badge">${c.count}</span>` +
+    (c.builtin ? '' : `<span class="nav-del" data-delcollection="${esc(c.id)}" title="删除收藏夹">×</span>`) + '</button>').join('');
+  $('#navMain').innerHTML =
+    big('home', '首页', ic.home, '') +
+    big('library', '本地库', ic.lib, b.stats.comics || 0) + subs('library', folderItems) +
+    big('favorites', '收藏夹', ic.fav, b.stats.favorites || 0, '<button class="nav-plus" data-addcollection title="新建收藏夹">+</button>') + subs('favorites', collItems) +
+    big('bookmarks', '书签', ic.bookmark, b.stats.bookmarks || 0);
+  const recycleCount = b.stats.recycleCount ?? b.stats.lost ?? 0;
+  $('#recycleSlot').innerHTML = `<button class="nav-item" data-view="recycle">${ic.trash}<span>回收站</span>${recycleCount ? `<span class="badge">${recycleCount}</span>` : ''}</button>`;
+  document.querySelectorAll('.nav-item[data-view]').forEach(el => el.classList.toggle('active', el.dataset.view === state.view));
 }
 function renderTags() {
   const tags = state.boot?.shelfTags || [];
@@ -95,15 +116,25 @@ async function loadHome() {
 async function render() {
   const v = state.view;
   const content = $('#content');
+  if (v !== 'settings' && hotkeyCapture) hotkeyCapture = false; // 离开设置页取消录入
   if (v !== 'reader') closeReader();
+  if (['recycle', 'bookmarks'].includes(v) && state.selectMode) { state.selectMode = false; state.selected.clear(); }
   try {
     if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
+    else if (v === 'recycle') { state.recycle = await api('/api/recycle'); content.innerHTML = viewRecycle(); }
+    else if (v === 'bookmarks') { state.bookmarks = await api('/api/bookmarks'); content.innerHTML = viewBookmarks(); }
     else if (v === 'detail') { state.detail = await api('/api/comics/' + encodeURIComponent(state.comicId)); content.innerHTML = viewDetail(); }
-    else if (v === 'profile' || v === 'settings') { state.profile = await api('/api/profile'); content.innerHTML = v === 'profile' ? viewProfile() : viewSettings(); }
+    else if (v === 'profile' || v === 'settings') {
+      state.profile = await api('/api/profile');
+      content.innerHTML = v === 'profile' ? viewProfile() : viewSettings();
+      if (v === 'settings') paintColorPicker();
+    }
     else {
       const params = new URLSearchParams({ sort: state.sort });
       if (state.q) params.set('q', state.q);
       if (v === 'favorites') params.set('favorite', 'true');
+      if (v === 'collection') params.set('collection', state.collectionId);
+      if (v === 'folder') params.set('folder', state.folderPath);
       if (v === 'tag') { params.set('tag', state.tag); params.set('tagMode', 'comic'); }
       const r = await api('/api/comics?' + params);
       state.comics = r.items; state.total = r.total;
@@ -112,14 +143,15 @@ async function render() {
   } catch (e) { content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
   content.scrollTop = 0;
   $('#content').classList.toggle('select-mode', state.selectMode);
-  $('#manageBtn').classList.toggle('active-mode', state.selectMode);
-  if (state.selectMode) content.insertAdjacentHTML('afterbegin', deleteBar());
+  $('#manageBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'delete');
+  $('#moveBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'move');
+  if (state.selectMode) content.insertAdjacentHTML('afterbegin', state.selectKind === 'move' ? moveBar() : deleteBar());
   renderTags();
 }
 
 function card(c) {
   const sub = c.tags?.[0] || '';
-  const sel = state.selectMode && !c.lost;
+  const sel = state.selectMode && !c.lost && (state.selectKind !== 'move' || c.favorite);
   const attrs = c.lost ? '' : (sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`);
   const cover = c.lost ? '<div class="lost-cover"><span>关联漫画已失联</span></div>'
     : (c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>');
@@ -134,16 +166,15 @@ function card(c) {
     <div class="card-sub">${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
 }
-/** 网格列数：列表够长时固定为「每行本数」；不足一行则按实际数量铺满，避免右侧空白。
- *  单个卡片有最大宽度上限，防止分组只有一两部时封面被拉得过大。 */
-function gridOpen(list) {
+/** 网格列数始终等于设置里的「每行本数」，作品数量不影响封面大小。
+ *  单个卡片有最大宽度上限，防止每行本数很少时封面被拉得过大。 */
+function gridOpen() {
   const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
-  const n = Math.max(1, Math.min(list.length, per));
-  return `<div class="grid" style="--cols:${n};max-width:${n * 480 + (n - 1) * 20}px">`;
+  return `<div class="grid" style="--cols:${per};max-width:${per * 480 + (per - 1) * 20}px">`;
 }
 function section(title, list, extra = '') {
   if (!list?.length) return '';
-  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen(list)}${list.map(card).join('')}</div></div>`;
+  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen()}${list.map(card).join('')}</div></div>`;
 }
 function viewHome() {
   const h = state.home;
@@ -154,14 +185,92 @@ function viewHome() {
     section('随机推荐', h.random, '<button class="more" id="reroll">换一批 ↻</button>') + section('最近添加', h.newlyAdded);
 }
 function viewGrid() {
-  const titles = { library: '本地库', favorites: '收藏夹', search: '搜索结果', tag: '标签：' + state.tag, settings: '设置' };
+  const titles = { library: '本地库', favorites: '收藏夹', search: '搜索结果', tag: '标签：' + state.tag, settings: '设置',
+    folder: state.boot?.folders?.find(f => f.path === state.folderPath)?.name || pathName(state.folderPath),
+    collection: state.boot?.collections?.find(c => c.id === state.collectionId)?.name || '收藏夹' };
   const sub = [];
   if (state.q) sub.push('关键词「' + state.q + '」');
   sub.push(state.total + ' 部作品');
   const body = state.comics.length
-    ? `${gridOpen(state.comics)}${state.comics.map(card).join('')}</div>`
+    ? `${gridOpen()}${state.comics.map(card).join('')}</div>`
     : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
-  return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${body}`;
+  const tip = (state.view === 'favorites' || state.view === 'collection') && (state.boot?.collections || []).length > 1
+    ? '<div class="hint" style="margin:0 0 10px">长按卡片约 0.1 秒后拖到左侧收藏夹即可移动；也可用右上角「移动」批量操作。</div>' : '';
+  return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${tip}${body}`;
+}
+function viewRecycle() {
+  const r = state.recycle;
+  const rows = r.items.map(it => {
+    const meta = [
+      it.code ? '禁漫号 ' + it.code : '',
+      it.recycledAt ? '移入 ' + it.recycledAt.slice(0, 10) : '',
+      it.orphan ? 'delete/ 中的文件夹（无作品记录）'
+        : [it.pageCount + ' 页', it.rating ? '评分 ' + it.rating + '★' : '', it.reviews ? it.reviews + ' 条书评' : ''].filter(Boolean).join(' · '),
+      it.originalPath ? '原位置 ' + it.originalPath : ''
+    ].filter(Boolean).join(' · ');
+    return `<div class="recycle-row">
+      <div class="pinfo"><div class="ptitle">${esc(it.title)}${it.orphan ? ' <span class="rbadge">无记录</span>' : ''}</div>
+        <div class="pmeta">${esc(meta)}</div>
+        ${it.folderExists ? '' : '<div class="rwarn">回收站里的文件夹已不存在，仍可移除记录</div>'}</div>
+      ${it.orphan ? '' : `<button class="btn small" data-detail="${esc(it.id)}">详情</button>`}
+      <button class="btn small" data-restore="${esc(it.id)}" ${it.orphan ? 'disabled' : ''}>还原</button>
+      <button class="btn small danger" data-purge="${esc(it.id)}">彻底删除</button></div>`;
+  }).join('');
+  const body = r.items.length ? `<div class="recycle-list">${rows}</div>`
+    : '<div class="empty"><span class="big">◫</span>回收站是空的<br>删除作品时，本地文件夹会移到这里</div>';
+  return `<div class="page-head"><h1>回收站</h1><span class="sub">${r.count} 个条目 · 文件夹位于 delete/</span></div>
+    <div class="recycle-bar"><span>移入回收站的作品仍保留书名、评分与书评；「还原」放回原书库，「彻底删除」或「清空回收站」会真正删掉文件夹和记录，释放磁盘空间。</span>
+      <span class="spacer"></span>
+      <button class="btn small" id="restoreAll" ${r.items.some(x => !x.orphan) ? '' : 'disabled'}>全部还原</button>
+      <button class="btn small danger-solid" id="emptyRecycle" ${r.count ? '' : 'disabled'}>清空回收站</button></div>${body}`;
+}
+function viewBookmarks() {
+  const items = state.bookmarks?.items || [];
+  const comics = new Set(items.map(x => x.comicId)).size;
+  const rows = items.map(b => {
+    const c = b.comic;
+    const thumb = c?.coverUrl ? `<img src="${c.coverUrl}" alt="">` : `<div class="bm-none">${c?.lost ? '关联漫画<br>已失联' : '无封面'}</div>`;
+    const title = c ? esc(c.title) : '作品记录已移除';
+    return `<div class="bm-row"><div class="bm-thumb">${thumb}</div>
+      <div class="bm-info"><div class="bm-title">${title}<span class="bm-page-badge">第 ${b.page + 1} 页</span></div>
+        <div class="bm-reason ${b.reason ? '' : 'none'}">${b.reason ? esc(b.reason) : '未填写原因'}</div>
+        <div class="bm-meta">${esc((b.createdAt || '').slice(0, 10))}${b.updatedAt ? ' · 编辑于 ' + esc(b.updatedAt.slice(0, 10)) : ''}${c ? ' · 共 ' + c.pageCount + ' 页' : ''}</div>
+        ${c?.lost ? '<div class="bm-lost">关联漫画已失联，可在回收站还原后继续阅读</div>' : ''}</div>
+      <button class="btn small primary" data-bmread="${esc(b.id)}" ${!c || c.lost ? 'disabled' : ''}>阅读</button>
+      <button class="btn small" data-bmedit="${esc(b.id)}">编辑原因</button>
+      <button class="btn small danger" data-bmdel="${esc(b.id)}">删除</button></div>`;
+  }).join('');
+  const body = items.length ? `<div class="bookmark-list">${rows}</div>`
+    : '<div class="empty"><span class="big">◫</span>还没有书签<br>阅读时点顶栏「书签」，可为当前页添加书签并写下原因</div>';
+  return `<div class="page-head"><h1>书签</h1><span class="sub">${items.length} 个书签 · ${comics} 部作品</span></div>
+    <div class="hint" style="margin:0 0 14px">点「阅读」会直接跳到对应页；书签只记录页码与原因，不会改动漫画文件。</div>${body}`;
+}
+function openBookmark(id) {
+  const b = (state.bookmarks?.items || []).find(x => x.id === id);
+  if (!b) return;
+  if (!b.comic || b.comic.lost) return toast('关联漫画已失联，无法跳转');
+  return openReader(b.comicId, b.page).catch(e => toast(e.message));
+}
+function editBookmarkReason(id) {
+  const b = (state.bookmarks?.items || []).find(x => x.id === id);
+  if (!b) return;
+  modal('编辑书签原因', `<div class="hint" style="margin:0 0 10px">${esc(b.comic?.title || '作品记录已移除')} · 第 ${b.page + 1} 页</div>
+    <div class="bm-form"><label>做书签的原因</label><textarea id="bmEditReason">${esc(b.reason || '')}</textarea></div>`,
+    `<span class="spacer"></span><button class="btn small" data-close>取消</button><button class="btn primary small" id="bmEditOk">保存</button>`, true);
+  $('#bmEditOk').onclick = async () => {
+    try {
+      const r = await api('/api/bookmarks', { method: 'POST', body: { id, reason: $('#bmEditReason').value.trim() } });
+      closeModal(); refreshBookmarks(r.items); toast('书签原因已更新');
+    } catch (e) { toast(e.message); }
+  };
+}
+async function deleteBookmark(id) {
+  const yes = await askConfirm('删除书签', '<div style="font-size:13px;color:#666;line-height:1.9">删除后不可恢复，作品与漫画文件不受影响。</div>', '删除书签');
+  if (!yes) return;
+  try {
+    const r = await api('/api/bookmarks?id=' + encodeURIComponent(id), { method: 'DELETE' });
+    refreshBookmarks(r.items); toast('书签已删除');
+  } catch (e) { toast(e.message); }
 }
 function viewProfile() {
   const p = state.profile;
@@ -182,7 +291,7 @@ function viewDetail() {
     `<span class="chip add" data-addfield="${kind}">+</span>`;
   const dateLine = `上架日期：${c.publishDate || c.addedAt?.slice(0, 10) || '—'} · 页数 ${c.pageCount} · ${c.views || 0} 次阅读 · ${c.code || '无禁漫号'}`;
   return `<button class="detail-back" data-back>‹ 返回</button><div class="detail-title" style="margin-bottom:14px">${esc(c.title)}</div>
-  ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。把文件夹放回原书库并重新「+ 添加」即可恢复关联。</div>` : ''}
+  ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。可在左栏「回收站」一键还原，或彻底清空释放磁盘空间。</div>` : ''}
   <div class="detail">
     <div class="detail-cover">${c.lost ? '<div class="detail-lost">关联漫画已失联</div>' : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '')}
       <div class="cover-foot">${esc(c.folderName)}<br>本地路径：${esc(c.path)}<br>${c.chapters?.length || 1} 个章节 · 共 ${c.pageCount} 页
@@ -244,7 +353,7 @@ function promptModal(title, label, value, onOk) {
 }
 
 /* ---------------- 添加（系统原生选择器） ---------------- */
-function closeMenus() { document.querySelector('.menu')?.remove(); document.querySelector('.add-menu')?.remove(); }
+function closeMenus() { document.querySelectorAll('.menu,.add-menu,.fav-menu,.reader-menu').forEach(x => x.remove()); }
 function openAddMenu() {
   closeMenus();
   const m = document.createElement('div');
@@ -303,7 +412,7 @@ function askDuplicate(n) {
 }
 
 /* ---------------- 删除 / 取消收藏 / 回收站 ---------------- */
-const RECYCLE_HINT = '如果不希望删除的本子占据本地内存，请手动选择清空回收站（项目目录下的 delete 文件夹）。';
+const RECYCLE_HINT = '如果不希望删除的本子占据本地内存，请到左栏「回收站」清空；也可以在那里一键还原作品。';
 function knownComic(id) {
   const pools = [state.comics, state.detail?.id === id ? [state.detail] : [],
     ...Object.values(state.home || {}).filter(Array.isArray), state.profile?.favorites || []];
@@ -353,7 +462,7 @@ async function applyRemove(ids, action) {
     if (moved) parts.push(`已移入回收站 <b>${moved}</b> 部，评分与书评保留`);
     if (failed.length) parts.push(`<span style="color:#d9534f">${failed.length} 部失败：${esc(failed.map(f => f.title + '(' + f.error + ')').join('；'))}</span>`);
     modal('操作完成', `<div class="hint" style="margin:0 0 8px;font-size:13px">${parts.join('<br>')}</div>` +
-      (moved ? `<div class="hint">${RECYCLE_HINT}<br>把文件夹放回原书库并重新「+ 添加」，即可恢复关联。</div>` : ''),
+      (moved ? `<div class="hint">${RECYCLE_HINT}<br>在回收站点「还原」即可自动放回原书库并恢复阅读。</div>` : ''),
       `<span class="spacer"></span><button class="btn primary" data-close>知道了</button>`, true);
   }
   return { unfavorited, moved };
@@ -375,12 +484,34 @@ function deleteBar() {
     <button class="btn small danger-solid" id="delSelected" ${n ? '' : 'disabled'}>删除选中</button>
     <button class="btn small" id="exitSelect">退出</button></div>`;
 }
-function enterSelectMode() {
-  state.selectMode = true; state.selected.clear();
-  if (['detail', 'settings'].includes(state.view)) go('library'); else render();
+function enterSelectMode(kind = 'delete') {
+  state.selectMode = true; state.selectKind = kind; state.selected.clear();
+  if (['detail', 'settings', 'recycle'].includes(state.view)) go(kind === 'move' ? 'favorites' : 'library');
+  else render();
 }
 function exitSelectMode() {
   state.selectMode = false; state.selected.clear(); render();
+}
+function moveBar() {
+  const n = state.selected.size;
+  const cols = state.boot?.collections || [];
+  return `<div class="delete-bar move-bar"><b>移动模式</b><span class="db-hint">框选或点圆圈选择收藏作品，再选择目标收藏夹</span>
+    <span class="spacer"></span><span class="sel-count">已选 <b id="selCount">${n}</b> 部</span>
+    <button class="btn small" id="selAll">全选</button>
+    <select class="bar-select" id="moveTargetSel">${cols.map(c => `<option value="${esc(c.id)}" ${c.id === state.moveTarget ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+    <button class="btn small primary" id="moveSelected" ${n ? '' : 'disabled'}>移动选中</button>
+    <button class="btn small" id="exitSelect">退出</button></div>`;
+}
+async function moveSelected() {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  try {
+    const r = await api('/api/comics/move', { method: 'POST', body: { ids, collectionId: state.moveTarget } });
+    state.selectMode = false; state.selected.clear();
+    await bootstrap(); await render();
+    const name = state.boot.collections.find(c => c.id === state.moveTarget)?.name || '';
+    toast(`已移动 ${r.moved} 部到「${name}」` + (r.failed?.length ? `，${r.failed.length} 部失败` : ''));
+  } catch (e) { toast(e.message); }
 }
 function toggleSelect(id) {
   state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
@@ -393,9 +524,12 @@ function updateSelectionUI() {
     el.querySelector('.select-dot')?.classList.toggle('on', on);
   });
   const n = state.selected.size;
-  const c = $('#selCount'), b = $('#delSelected');
+  const c = $('#selCount'), b = $('#delSelected') || $('#moveSelected');
   if (c) c.textContent = n;
-  if (b) { b.disabled = !n; b.textContent = n ? `删除选中 (${n})` : '删除选中'; }
+  if (b) {
+    const label = b.id === 'moveSelected' ? '移动选中' : '删除选中';
+    b.disabled = !n; b.textContent = n ? `${label} (${n})` : label;
+  }
 }
 async function deleteSelected() {
   const ids = [...state.selected];
@@ -408,6 +542,157 @@ async function deleteSelected() {
     await render();
   } catch (e) { toast(e.message); }
 }
+/* ---------------- 回收站视图：还原 / 彻底删除 / 清空 ---------------- */
+function askConfirm(title, body, okLabel) {
+  return new Promise(resolve => {
+    modal(title, body, `<span class="spacer"></span><button class="btn" id="cfCancel">取消</button><button class="btn danger-solid" id="cfOk">${esc(okLabel)}</button>`, true);
+    const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
+    pendingConfirm = () => done(false);
+    $('#cfCancel').onclick = () => done(false);
+    $('#cfOk').onclick = () => done(true);
+    document.querySelector('.modal-close').onclick = () => done(false);
+  });
+}
+async function restoreRecycle(ids) {
+  if (!ids.length) return toast('没有可还原的作品');
+  try {
+    const r = await api('/api/recycle/restore', { method: 'POST', body: { ids } });
+    await bootstrap(); await render();
+    toast(`已还原 ${r.moved} 部作品` + (r.failed?.length ? `，${r.failed.length} 部失败：${r.failed.map(f => f.error).join('；')}` : ''));
+  } catch (e) { toast(e.message); }
+}
+async function purgeRecycle(ids) {
+  const all = !ids;
+  const n = all ? (state.recycle?.count || 0) : ids.length;
+  if (!n) return toast('回收站是空的');
+  const title = all ? '清空回收站' : '彻底删除作品';
+  const ok = await askConfirm(title,
+    `<div style="font-size:13px;color:#666;line-height:1.9">将<b style="color:#d9534f">永久删除</b> ${n} 个条目在 <b>delete/</b> 里的漫画文件夹，并移除对应的书名、评分、书评与阅读记录。<br>此操作不可撤销，删除后释放磁盘空间。</div>`,
+    all ? '清空回收站' : '彻底删除');
+  if (!ok) return;
+  try {
+    const r = await api('/api/recycle/purge', { method: 'POST', body: all ? {} : { ids } });
+    await bootstrap(); await render();
+    toast(`已彻底删除 ${r.removed} 个条目` + (r.failed?.length ? `，${r.failed.length} 个失败` : ''));
+  } catch (e) { toast(e.message); }
+}
+/* ---------------- 收藏到指定收藏夹 ---------------- */
+async function toggleFavorite(id, e) {
+  const c = knownComic(id);
+  const cols = state.boot?.collections || [];
+  if (c?.favorite || cols.length <= 1) {
+    try {
+      await api(`/api/comics/${id}/favorite`, { method: 'POST', body: c?.favorite ? { value: false } : { value: true } });
+      await bootstrap();
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  openFavMenu(id, e);
+}
+function openFavMenu(id, e) {
+  closeMenus();
+  const cols = state.boot.collections;
+  const m = document.createElement('div');
+  m.className = 'fav-menu';
+  m.style.left = Math.max(8, Math.min(e.clientX || 100, innerWidth - 190)) + 'px';
+  m.style.top = Math.max(8, Math.min((e.clientY || 100) + 6, innerHeight - cols.length * 34 - 50)) + 'px';
+  m.innerHTML = '<div class="fav-menu-head">收藏到</div>' +
+    cols.map(c => `<button data-favtarget="${esc(c.id)}">${ic.fav}<span>${esc(c.name)}</span></button>`).join('');
+  document.body.appendChild(m);
+  m.querySelectorAll('[data-favtarget]').forEach(b => b.onclick = async () => {
+    const cid = b.dataset.favtarget, name = b.querySelector('span').textContent;
+    closeMenus();
+    try {
+      await api(`/api/comics/${id}/favorite`, { method: 'POST', body: { value: true, collectionId: cid } });
+      await bootstrap(); toast('已收藏到「' + name + '」');
+    } catch (err) { toast(err.message); }
+  });
+}
+
+/* ---------------- 长按卡片拖到侧栏收藏夹 ---------------- */
+let cardDrag = null;
+function startCardDrag(d) {
+  d.active = true;
+  suppressClick = true;
+  const c = knownComic(d.id);
+  const ghost = document.createElement('div');
+  ghost.className = 'drag-ghost';
+  ghost.innerHTML = `${ic.fav}<span>${esc(c?.title || '')}</span><em>松手放到左侧收藏夹</em>`;
+  document.body.appendChild(ghost);
+  d.ghost = ghost;
+  document.body.classList.add('card-dragging');
+  $('.sidebar').classList.remove('collapsed');
+  state.expanded.favorites = true;
+  renderNav();
+  Object.assign(ghost.style, { left: (d.x + 14) + 'px', top: (d.y + 14) + 'px' });
+  if ((state.boot?.collections || []).length < 2) toast('先点侧栏「收藏夹」旁的 + 新建一个收藏夹');
+}
+function cancelCardDrag() {
+  const d = cardDrag;
+  if (!d) return;
+  clearTimeout(d.timer); cardDrag = null;
+  if (!d.active) return;
+  d.ghost?.remove();
+  document.body.classList.remove('card-dragging');
+  document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
+  setTimeout(() => { suppressClick = false; }, 90);
+}
+async function applyCardDrag(id, collectionId) {
+  const c = knownComic(id);
+  if (c?.favorite && (c.collectionId || 'default') === collectionId) return toast('作品已在该收藏夹');
+  try {
+    if (c?.favorite) await api('/api/comics/move', { method: 'POST', body: { ids: [id], collectionId } });
+    else await api(`/api/comics/${id}/favorite`, { method: 'POST', body: { value: true, collectionId } });
+    await bootstrap();
+    const name = state.boot.collections.find(x => x.id === collectionId)?.name || '';
+    toast(`已${c?.favorite ? '移动' : '收藏'}到「${name}」`);
+  } catch (e) { toast(e.message); }
+}
+document.addEventListener('mousedown', e => {
+  if (e.button !== 0 || state.selectMode || e.target.closest('button,input,select,#overlay,#reader,.recycle-row,.delete-bar')) return;
+  const card = e.target.closest('.card[data-read]');
+  if (!card) return;
+  const d = { id: card.dataset.read, x: e.clientX, y: e.clientY, active: false, target: '' };
+  d.timer = setTimeout(() => startCardDrag(d), 100);
+  cardDrag = d;
+});
+document.addEventListener('mousemove', e => {
+  const d = cardDrag;
+  if (!d) return;
+  if (!d.active) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 14) { clearTimeout(d.timer); cardDrag = null; }
+    return;
+  }
+  if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8) d.moved = true;
+  Object.assign(d.ghost.style, { left: (e.clientX + 14) + 'px', top: (e.clientY + 14) + 'px' });
+  document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  let el = under?.closest('[data-collection]');
+  if (!el && under?.closest('.nav-subs-favorites')) {
+    const items = [...document.querySelectorAll('.nav-subs-favorites [data-collection]')];
+    for (const x of items) if (!el || Math.abs(x.getBoundingClientRect().top + x.getBoundingClientRect().height / 2 - e.clientY)
+      < Math.abs(el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2 - e.clientY)) el = x;
+  }
+  if (el) { el.classList.add('drop-target'); d.target = el.dataset.collection; }
+  else d.target = '';
+});
+document.addEventListener('mouseup', () => {
+  const d = cardDrag;
+  if (!d) return;
+  clearTimeout(d.timer); cardDrag = null;
+  if (!d.active) return;
+  d.ghost?.remove();
+  document.body.classList.remove('card-dragging');
+  document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
+  const target = d.target;
+  // 0.1 秒很短：若只是按住后原地松手（没真正拖动），仍按普通点击处理，避免吃掉「打开阅读」
+  if (!d.moved && !target) { suppressClick = false; return; }
+  setTimeout(() => { suppressClick = false; }, 90);
+  if (target) applyCardDrag(d.id, target);
+});
+document.addEventListener('dragstart', e => { if (cardDrag) e.preventDefault(); });
+window.addEventListener('blur', cancelCardDrag);
+
 /* 左键按住框选 */
 let boxSel = null, suppressClick = false;
 document.addEventListener('mousedown', e => {
@@ -445,13 +730,192 @@ document.addEventListener('mouseup', () => {
   boxSel = null;
 });
 
+/* ---------------- 阅读背景颜色与方案 ---------------- */
+const DEFAULT_READER_BG = '#1c1c1c';
+const BG_PRESETS = [['#1c1c1c', '默认'], ['#000000', '纯黑'], ['#333333', '深灰'], ['#ffffff', '纯白'],
+  ['#f5f5f5', '浅灰'], ['#f7ecd9', '米黄'], ['#dfe9d5', '浅绿'], ['#1f2a33', '藏青']];
+function hsvToRgb(h, s, v) {
+  const c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c;
+  const seg = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]][Math.floor(h / 60) % 6];
+  return seg.map(n => Math.round((n + m) * 255));
+}
+function hsvToHex(h, s, v) {
+  return '#' + hsvToRgb(h, s, v).map(n => n.toString(16).padStart(2, '0')).join('');
+}
+function hexToHsv(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255, g = parseInt(hex.slice(3, 5), 16) / 255, b = parseInt(hex.slice(5, 7), 16) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let h = 0;
+  if (d) h = max === r ? 60 * (((g - b) / d) % 6) : max === g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
+  if (h < 0) h += 360;
+  return { h, s: max ? d / max : 0, v: max };
+}
+function currentBg() {
+  const s = state.boot.settings;
+  return s.readerBgEnabled && /^#[0-9a-f]{6}$/i.test(s.readerBg || '') ? s.readerBg : DEFAULT_READER_BG;
+}
+function applyReaderBg() { const st = $('#rStage'); if (st) st.style.background = currentBg(); }
+let bgHSV = hexToHsv(DEFAULT_READER_BG), bgSaveTimer = null;
+function paintColorPicker() {
+  const hex = currentBg();
+  bgHSV = hexToHsv(hex);
+  const a = (bgHSV.h - 90) * Math.PI / 180;
+  const dot = $('#cpDot');
+  if (dot) { dot.style.left = (50 + bgHSV.s * 50 * Math.cos(a)) + '%'; dot.style.top = (50 + bgHSV.s * 50 * Math.sin(a)) + '%'; }
+  const bar = $('#cpValue');
+  if (bar) bar.style.background = `linear-gradient(to right,#000,${hsvToHex(bgHSV.h, bgHSV.s, 1)})`;
+  const handle = $('#cpHandle'); if (handle) handle.style.left = (bgHSV.v * 100) + '%';
+  const prev = $('#cpPreview'); if (prev) prev.style.background = hex;
+  const inp = $('#cpHex'); if (inp && document.activeElement !== inp) inp.value = hex.toUpperCase();
+}
+function persistReaderBg() {
+  clearTimeout(bgSaveTimer);
+  bgSaveTimer = setTimeout(() => {
+    const s = state.boot.settings;
+    api('/api/settings', { method: 'POST', body: { readerBg: s.readerBg, readerBgEnabled: s.readerBgEnabled, readerThemeId: s.readerThemeId } })
+      .catch(e => toast(e.message));
+  }, 220);
+}
+function setReaderColor(hex) {
+  hex = String(hex || '').toLowerCase();
+  if (!/^#[0-9a-f]{6}$/.test(hex)) return;
+  Object.assign(state.boot.settings, { readerBg: hex, readerBgEnabled: true, readerThemeId: '' });
+  const on = $('#setReaderBgOn'); if (on) on.checked = true;
+  paintColorPicker(); applyReaderBg();
+  document.querySelectorAll('.theme-chip').forEach(x => x.classList.remove('active'));
+  persistReaderBg();
+}
+function themeChips() {
+  const list = state.boot.readerThemes || [], active = state.boot.settings.readerThemeId;
+  return list.length ? list.map(t =>
+    `<button class="theme-chip ${active === t.id ? 'active' : ''}" data-applytheme="${esc(t.id)}" title="应用方案"><span class="theme-swatch" style="background:${esc(t.color)}"></span><span>${esc(t.name)}</span><span class="theme-del" data-deltheme="${esc(t.id)}" title="删除方案">×</span></button>`).join('')
+    : '<span class="hint">还没有保存的方案，选好颜色后输入名称保存即可</span>';
+}
+async function applyReaderTheme(id) {
+  try {
+    const r = await api('/api/reader-themes/apply', { method: 'POST', body: { id } });
+    state.boot.settings = r.settings;
+    const on = $('#setReaderBgOn'); if (on) on.checked = true;
+    paintColorPicker(); applyReaderBg();
+    const list = $('#themeList'); if (list) list.innerHTML = themeChips();
+    closeMenus();
+    toast('已应用「' + ((state.boot.readerThemes || []).find(t => t.id === id)?.name || '') + '」背景');
+  } catch (e) { toast(e.message); }
+}
+let cpDrag = null;
+function updateFromPicker(e) {
+  if (!cpDrag) return;
+  if (cpDrag.kind === 'wheel') {
+    const r = $('#cpWheel').getBoundingClientRect(), R = r.width / 2;
+    const dx = e.clientX - (r.left + R), dy = e.clientY - (r.top + R);
+    const s = Math.min(1, Math.hypot(dx, dy) / R);
+    const h = (Math.atan2(dy, dx) * 180 / Math.PI + 90 + 360) % 360;
+    setReaderColor(hsvToHex(h, s, bgHSV.v));
+  } else {
+    const r = $('#cpValue').getBoundingClientRect();
+    const v = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    setReaderColor(hsvToHex(bgHSV.h, bgHSV.s, v));
+  }
+}
+document.addEventListener('mousedown', e => {
+  const wheel = e.target.closest('#cpWheel'), bar = e.target.closest('#cpValue');
+  if (!wheel && !bar) return;
+  e.preventDefault();
+  cpDrag = { kind: wheel ? 'wheel' : 'value' };
+  updateFromPicker(e);
+});
+document.addEventListener('mousemove', e => { if (cpDrag) updateFromPicker(e); });
+document.addEventListener('mouseup', () => { cpDrag = null; });
+
+/* ---------------- 自动阅读快捷键 ---------------- */
+const DEFAULT_AUTO_HOTKEY = 'Ctrl+Shift+KeyA';
+const HOTKEY_NAMES = { Space: '空格', Enter: '回车', Escape: 'Esc', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓',
+  PageUp: 'PageUp', PageDown: 'PageDown', Home: 'Home', End: 'End', Backspace: '退格', Tab: 'Tab',
+  Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Backquote: '`' };
+let hotkeyCapture = false;
+function currentHotkey() {
+  const h = state.boot?.settings?.autoReadHotkey;
+  return typeof h === 'string' ? h : DEFAULT_AUTO_HOTKEY;
+}
+/** 组合以 e.code 记录（不受输入法/键盘布局影响），例如 Ctrl+Shift+KeyA。 */
+function comboFromEvent(e) {
+  const code = e.code || '';
+  if (!code || /^(Control|Alt|Shift|Meta)(Left|Right)?$/.test(code) || ['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return '';
+  const mods = [];
+  if (e.ctrlKey) mods.push('Ctrl');
+  if (e.altKey) mods.push('Alt');
+  if (e.shiftKey) mods.push('Shift');
+  if (e.metaKey) mods.push('Meta');
+  return [...mods, code].join('+');
+}
+function isHotkeyEvent(e, combo) { return !!combo && comboFromEvent(e) === combo; }
+function hotkeyLabel(combo) {
+  if (!combo) return '未设置';
+  return combo.split('+').map(x => HOTKEY_NAMES[x] || x.replace(/^Key([A-Z])$/, '$1').replace(/^Digit(\d)$/, '$1').replace(/^Numpad/, '小键盘 ')).join(' + ');
+}
+function renderHotkeySetting() {
+  const b = $('#setHotkey'); if (!b) return;
+  b.textContent = hotkeyCapture ? '请按下组合键…' : hotkeyLabel(currentHotkey());
+  b.classList.toggle('primary', hotkeyCapture);
+  b.classList.toggle('capturing', hotkeyCapture);
+  const tip = $('#hotkeyTip'); if (tip) tip.textContent = hotkeyCapture ? '按 Esc 取消录入' : `当前：${hotkeyLabel(currentHotkey())}`;
+}
+async function saveAutoHotkey(combo) {
+  try {
+    const r = await api('/api/settings', { method: 'POST', body: { autoReadHotkey: combo } });
+    state.boot.settings.autoReadHotkey = r.settings.autoReadHotkey;
+    renderHotkeySetting();
+    toast(combo ? `自动阅读快捷键已设为 ${hotkeyLabel(combo)}` : '已清除自动阅读快捷键');
+  } catch (e) { toast(e.message); }
+}
+document.addEventListener('keydown', e => {
+  if (!hotkeyCapture) return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.key === 'Escape' || e.code === 'Escape') { hotkeyCapture = false; renderHotkeySetting(); return toast('已取消录入'); }
+  const combo = comboFromEvent(e);
+  if (!combo) return; // 只按修饰键时继续等待
+  hotkeyCapture = false;
+  saveAutoHotkey(combo);
+}, true);
+
 /* ---------------- 设置 / 标签 / 排序 ---------------- */
 function viewSettings() {
-  const s = state.boot.settings;
+  const s = state.boot.settings, dh = habitById(s.defaultHabitId);
   return `<div class="page-head"><h1>设置</h1></div>
   <div class="form-row"><label>显示名称</label><input type="text" id="setName" value="${esc(state.profile.user.name)}"><button class="btn small" id="saveName">保存</button></div>
   <div class="form-row"><label>每行本数</label><select id="setPerRow">${Array.from({length:11},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===(Number(s.perRow)||8)?'selected':''}>${n} 本</option>`).join('')}</select>
     <span class="hint" style="margin:0">选择后立即生效；封面等比缩放，默认 8 本</span></div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>阅读习惯</h2>
+    <div class="hint" style="margin:0 0 10px">默认组合：<b id="habitCurrent">${esc(dh.name)}</b>；阅读页可为某部作品单独设置，单独设置优先</div>
+    <div class="hint" style="margin:0;font-weight:600;color:#555">每屏页数</div>
+    <div class="habit-opts">${HABIT_PAGES.map(([id, , name]) => `<button class="habit-opt ${String(dh.pages) === id ? 'active' : ''}" data-defaulthabitpages="${id}">${name}</button>`).join('')}</div>
+    <div class="hint" style="margin:0;font-weight:600;color:#555">阅读方向</div>
+    <div class="habit-opts">${HABIT_DIRS.map(([id, name]) => `<button class="habit-opt ${dh.direction === id ? 'active' : ''}" data-defaulthabitdir="${id}">${name}</button>`).join('')}</div>
+  </div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>自动阅读</h2>
+    <div class="form-row"><label>进入快捷键</label>
+      <button class="btn small ${hotkeyCapture ? 'primary capturing' : ''}" id="setHotkey">${esc(hotkeyCapture ? '请按下组合键…' : hotkeyLabel(currentHotkey()))}</button>
+      <button class="btn small" id="hotkeyDefault">恢复默认</button>
+      <button class="btn small" id="hotkeyClear">清除</button>
+      <span class="hint" id="hotkeyTip" style="margin:0">当前：${esc(hotkeyLabel(currentHotkey()))}</span></div>
+    <div class="hint" style="margin:0">点击左侧按钮后按下任意按键或组合键即可录入（按 Esc 取消）。阅读器中按该键进入自动阅读；自动阅读时进行任何操作都会退出该模式。</div>
+  </div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>阅读背景颜色</h2>
+    <label class="opt-row"><input type="checkbox" id="setReaderBgOn" ${s.readerBgEnabled ? 'checked' : ''}>自定义阅读背景（关闭时使用默认深色）</label>
+    <div class="color-picker">
+      <div class="cp-wheel" id="cpWheel"><span class="cp-dot" id="cpDot"></span></div>
+      <div class="cp-preview" id="cpPreview"></div>
+      <div class="cp-value" id="cpValue"><span class="cp-handle" id="cpHandle"></span></div>
+      <div class="cp-hexrow"><input type="text" id="cpHex" maxlength="7" spellcheck="false" value="${esc(currentBg().toUpperCase())}"><span class="hint" style="margin:0;white-space:nowrap">可输入 #RRGGBB</span></div>
+    </div>
+    <div class="cp-presets">${BG_PRESETS.map(([c, n]) => `<button class="cp-preset" data-preset="${c}" title="${esc(n)}"><span style="background:${c}"></span>${esc(n)}</button>`).join('')}</div>
+    <div class="form-row" style="margin-top:16px"><label>方案名称</label><input type="text" id="themeName" placeholder="给当前背景起个名字"><button class="btn small" id="saveTheme">保存当前方案</button></div>
+    <div class="theme-list" id="themeList">${themeChips()}</div>
+  </div>
+  <div class="detail-sep"></div>
   <label class="opt-row"><input type="checkbox" id="setOnline" ${s.onlineMetadata ? 'checked' : ''}>默认启用在线元数据（添加书库时仍可单独选择）</label>
   <div class="form-row"><label>站点地址</label><input type="text" id="setBase" value="${esc(s.metadataBaseUrl || 'https://18comic.vip')}"></div>
   <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
@@ -460,7 +924,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.13 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.24 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -473,64 +937,530 @@ function openSortMenu() {
 
 /* ---------------- reader ---------------- */
 let reader = null;
+const HABIT_DIRS = [['ltr', '从左到右'], ['rtl', '从右到左'], ['down', '向下阅读']];
+const HABIT_PAGES = [['1', 1, '单页'], ['2', 2, '双页']];
+function habitList() { return state.boot?.readerHabits || []; }
+function habitById(id) { return habitList().find(h => h.id === id) || habitList()[0] || { id: '1-ltr', pages: 1, direction: 'ltr', name: '单页 · 从左到右' }; }
+/** 作品单独设置优先，否则跟随设置页的默认习惯。 */
+function currentHabitId() { return reader?.comic.habitId || state.boot?.settings?.defaultHabitId || '1-ltr'; }
+function habit() { return habitById(currentHabitId()); }
+function habitStep() { return habit().pages || 1; }
+function groupStart(i) {
+  const step = habitStep(), last = Math.floor((reader.comic.pageUrls.length - 1) / step) * step;
+  return Math.max(0, Math.min(Math.floor(i / step) * step, last));
+}
+const AUTO_STEPS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; // 常用档位：最低 1s、最高 10s
+const AUTO_MIN = 1, AUTO_MAX = 60; // 自定义输入允许超出常用档位
+const autoRead = { on: false, left: 0, timer: null };
+function autoInterval() {
+  const n = Number(state.boot?.settings?.autoReadInterval) || 5;
+  return Math.max(AUTO_MIN, Math.min(AUTO_MAX, Math.round(n)));
+}
+function updateAutoBtn() {
+  const b = $('#rAuto'); if (!b) return;
+  b.textContent = autoRead.on ? `自动阅读 ${autoRead.left}s` : '自动阅读';
+  b.classList.toggle('active', autoRead.on);
+}
+/** 只停止计时并同步开关文案，不重建菜单（用于菜单内部操作）。 */
+function haltAutoRead(msg) {
+  clearInterval(autoRead.timer); autoRead.timer = null; autoRead.on = false; autoRead.left = 0;
+  updateAutoBtn();
+  const t = $('#rAutoToggle'); if (t) { t.textContent = '开启自动阅读'; t.classList.remove('active'); }
+  if (msg) toast(msg);
+}
+function stopAutoRead(msg) {
+  const wasOn = autoRead.on;
+  haltAutoRead();
+  if (wasOn && document.querySelector('.auto-menu') && $('#rAuto')) openReaderAutoMenu($('#rAuto'));
+  if (msg) toast(msg);
+}
+function startAutoRead() {
+  clearInterval(autoRead.timer);
+  autoRead.on = true; autoRead.left = autoInterval();
+  updateAutoBtn();
+  autoRead.timer = setInterval(() => {
+    if (!reader) return stopAutoRead();
+    const step = habitStep(), last = Math.floor((reader.comic.pageUrls.length - 1) / step) * step;
+    if (reader.index >= last) return stopAutoRead('已读到最后一页，自动阅读已停止');
+    autoRead.left--;
+    if (autoRead.left <= 0) { autoRead.left = autoInterval(); show(reader.index + step, true); }
+    updateAutoBtn();
+  }, 1000);
+}
+/** 非自动触发的翻页视作用户操作，直接退出自动阅读。 */
+function interruptAutoRead() { if (autoRead.on) haltAutoRead('已进行其他操作，自动阅读已停止'); }
+async function setAutoInterval(n, btn) {
+  const raw = Number(n);
+  if (String(n).trim() === '' || !Number.isFinite(raw) || raw < AUTO_MIN || raw > AUTO_MAX) {
+    return toast(`请输入 ${AUTO_MIN}–${AUTO_MAX} 之间的整数秒`);
+  }
+  n = Math.max(AUTO_MIN, Math.min(AUTO_MAX, Math.round(raw)));
+  state.boot.settings.autoReadInterval = n;
+  api('/api/settings', { method: 'POST', body: { autoReadInterval: n } }).catch(() => {});
+  if (autoRead.on) { autoRead.left = n; updateAutoBtn(); }
+  openReaderAutoMenu(btn); toast(`翻页间隔已设为 ${n} 秒`);
+}
+function placeReaderMenu(m, btn) {
+  const r = btn.getBoundingClientRect();
+  m.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+  m.style.top = (r.bottom + 6) + 'px';
+  $('#reader').appendChild(m);
+}
+function openReaderAutoMenu(btn) {
+  closeMenus();
+  const cur = autoInterval();
+  const m = document.createElement('div');
+  m.className = 'reader-menu auto-menu';
+  m.innerHTML = `<button id="rAutoToggle" class="${autoRead.on ? 'active' : ''}">${autoRead.on ? '停止自动阅读' : '开启自动阅读'}</button>
+    <div class="menu-label">翻页间隔（秒）</div>
+    <div class="iv-grid">${AUTO_STEPS.map(n => `<button data-autointerval="${n}" class="${cur === n ? 'active' : ''}">${n}s</button>`).join('')}</div>
+    <div class="menu-label">自定义间隔（可输入 ${AUTO_MIN}–${AUTO_MAX} 秒）</div>
+    <div class="iv-custom"><input id="rAutoCustom" type="number" min="${AUTO_MIN}" max="${AUTO_MAX}" step="1" value="${cur}" placeholder="秒数" title="自定义秒数"><button id="rAutoApply">应用</button></div>
+    <div class="menu-hint">任意操作都会退出自动阅读${currentHotkey() ? ' · 快捷键 ' + esc(hotkeyLabel(currentHotkey())) : ''}<br>到最后一页会自动停止</div>`;
+  placeReaderMenu(m, btn);
+}
+function habitDirHint(dir) {
+  return dir === 'rtl' ? '← 下一页 · → 上一页'
+    : dir === 'down' ? '↓ 平滑下滚 · ↑ 平滑上滚（滚轮 / 长按）'
+      : '→ 下一页 · ← 上一页';
+}
+/* ----- 向下阅读：连续纵向滚动 + 平滑过渡 ----- */
+const WHEEL_MERGE = 90;      // 同一手势内连续 wheel 的合并窗口（远短于原先 350ms 硬冷却）
+const WHEEL_UNIT = 100;      // 累积多少像素的 delta 算再滚一屏
+const KEY_HOLD_DELAY = 220;  // 按住方向键多久后进入缓慢连续滚动（等首次过渡动画走完）
+const KEY_HOLD_SPEED = 14;   // 连续滚动每帧像素（约 1.2~1.5 秒过一屏）
+const scr = { raf: 0, driving: false, group: 0, tops: [], from: 0, to: 0, t0: 0, dur: 0 };
+const wheelState = { last: 0, accum: 0, steps: 0 };
+const hold = { dir: 0, raf: 0, start: 0, last: 0 };
+let progressAt = 0, lastProgressPage = -1, topRefreshRaf = 0;
+
+function scrollEl() { return $('#rScroll'); }
+function groupCount() { return reader ? Math.ceil(reader.comic.pageUrls.length / habitStep()) : 0; }
+function clampGroup(g) { return Math.max(0, Math.min(groupCount() - 1, Math.round(g))); }
+function maxScroll() { const s = scrollEl(); return s ? Math.max(0, s.scrollHeight - s.clientHeight) : 0; }
+function setScreenHeight() { const p = $('#rPages'), s = scrollEl(); if (p && s) p.style.setProperty('--screen-h', s.clientHeight + 'px'); }
+function refreshTops() {
+  const s = scrollEl(), p = $('#rPages'); if (!s || !p) return;
+  const base = s.getBoundingClientRect().top - s.scrollTop;
+  scr.tops = [...p.children].map(el => el.getBoundingClientRect().top - base);
+}
+function scheduleTopRefresh() {
+  if (topRefreshRaf) return;
+  topRefreshRaf = requestAnimationFrame(() => {
+    topRefreshRaf = 0;
+    if (habit().direction !== 'down' || !scrollEl()) return;
+    refreshTops();
+    if (scr.raf) scr.to = Math.min(scr.tops[scr.group] ?? 0, maxScroll());
+  });
+}
+function cancelScrollAnim() {
+  if (scr.raf) { cancelAnimationFrame(scr.raf); scr.raf = 0; }
+  scr.driving = false;
+}
+function visibleGroup() {
+  const s = scrollEl(); if (!s) return 0;
+  const mid = s.scrollTop + s.clientHeight * .5;
+  let g = 0;
+  for (let k = 0; k < scr.tops.length; k++) { if (scr.tops[k] <= mid + 1) g = k; else break; }
+  return clampGroup(g);
+}
+function maybeProgress(page, force = false) {
+  const now = performance.now();
+  if (!force && lastProgressPage !== -1 && now - progressAt < 400) return;
+  progressAt = now;
+  if (lastProgressPage === page) return;
+  lastProgressPage = page;
+  api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page } }).catch(() => {});
+}
+function flushProgress() { if (reader) maybeProgress(reader.index, true); }
+/** 信息栏、页码输入、进度与书签按钮跟随当前显示的一组。 */
+function updatePageInfo(index) {
+  const urls = reader.comic.pageUrls, b = Math.min(index + habitStep() - 1, urls.length - 1);
+  $('#rCount').textContent = b > index ? `${index + 1}-${b + 1} / ${urls.length}` : `${index + 1} / ${urls.length}`;
+  $('#rTotal').textContent = `/ ${urls.length}`;
+  $('#rPage').value = index + 1;
+  maybeProgress(index);
+  updateBookmarkBtn();
+}
+function syncVisibleGroup() {
+  if (!reader || habit().direction !== 'down') return;
+  const g = visibleGroup();
+  if (reader.index !== g * habitStep()) { reader.index = g * habitStep(); updatePageInfo(reader.index); }
+  else if (lastProgressPage === -1) updatePageInfo(reader.index);
+}
+function animateTo(to, dur) {
+  cancelScrollAnim();
+  const s = scrollEl(); if (!s) return;
+  to = Math.max(0, Math.min(to, maxScroll()));
+  const from = s.scrollTop;
+  if (dur === 0 || Math.abs(to - from) < 1) { s.scrollTop = to; syncVisibleGroup(); flushProgress(); return; }
+  scr.from = from; scr.to = to; scr.t0 = performance.now(); scr.dur = dur; scr.driving = true;
+  const tick = now => {
+    const s2 = scrollEl();
+    if (!s2) { scr.raf = 0; scr.driving = false; return; }
+    const p = Math.min(1, (now - scr.t0) / scr.dur);
+    const e = p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+    scr.driving = true;
+    s2.scrollTop = scr.from + (scr.to - scr.from) * e;
+    syncVisibleGroup();
+    if (p < 1) scr.raf = requestAnimationFrame(tick);
+    else { scr.raf = 0; scr.driving = false; syncVisibleGroup(); flushProgress(); }
+  };
+  scr.raf = requestAnimationFrame(tick);
+}
+function scrollToGroup(g, dur) {
+  if (habit().direction !== 'down') return;
+  g = clampGroup(g);
+  const s = scrollEl(); if (!s) return;
+  if (scr.tops.length !== groupCount()) refreshTops();
+  scr.group = g;
+  const to = Math.min(scr.tops[g] ?? 0, maxScroll());
+  const d = dur === 0 ? 0 : (dur ?? Math.min(700, Math.max(260, 260 + Math.abs(to - s.scrollTop) / Math.max(1, s.clientHeight) * 150)));
+  animateTo(to, d);
+}
+function scrollByGroups(d) { return scrollToGroup(scr.group + d); }
+/** 滚轮：首下立即响应，同手势内的小 delta 合并，独立两次滚轮叠加成两屏。 */
+function onReaderWheel(e) {
+  const now = performance.now();
+  const fresh = now - wheelState.last > WHEEL_MERGE;
+  if (fresh) { wheelState.accum = 0; wheelState.steps = 0; scrollByGroups(e.deltaY > 0 ? 1 : -1); }
+  wheelState.last = now;
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? ($('#rScroll')?.clientHeight || 800) : 1;
+  wheelState.accum += Math.abs(e.deltaY) * unit;
+  const want = Math.min(3, Math.max(1, Math.round(wheelState.accum / WHEEL_UNIT)));
+  if (want > wheelState.steps) {
+    if (fresh) wheelState.steps = 1;
+    for (let k = wheelState.steps; k < want; k++) scrollByGroups(e.deltaY > 0 ? 1 : -1);
+    wheelState.steps = want;
+  } else if (fresh) wheelState.steps = 1;
+}
+/** 短按平滑过渡一屏，按住则进入缓慢连续滚动。 */
+function startKeyHold(dir) {
+  if (hold.dir === dir && hold.raf) return;
+  stopKeyHold();
+  hold.dir = dir; hold.start = performance.now(); hold.last = hold.start;
+  scrollByGroups(dir);
+  const loop = now => {
+    if (!hold.dir || !reader || habit().direction !== 'down') { hold.raf = 0; return; }
+    const dt = Math.min(48, now - hold.last); hold.last = now;
+    if (now - hold.start > KEY_HOLD_DELAY && !scr.raf) {
+      const s = scrollEl(); if (!s) { hold.raf = 0; return; }
+      s.scrollTop = Math.max(0, Math.min(maxScroll(), s.scrollTop + dir * KEY_HOLD_SPEED * dt / 16.7));
+      syncVisibleGroup(); scr.group = visibleGroup();
+    }
+    hold.raf = requestAnimationFrame(loop);
+  };
+  hold.raf = requestAnimationFrame(loop);
+}
+function stopKeyHold() {
+  hold.dir = 0;
+  if (hold.raf) { cancelAnimationFrame(hold.raf); hold.raf = 0; }
+  if (reader && habit().direction === 'down' && scrollEl()) { if (!scr.raf) scr.group = visibleGroup(); flushProgress(); }
+}
+/** 按当前习惯重建图片区与点击区；习惯切换时无需重开阅读器。 */
+function buildReaderStage() {
+  const h = habit(), vert = h.direction === 'down';
+  const hits = vert
+    ? `<div class="reader-hit top" data-flip="-1"></div><div class="reader-hit bottom" data-flip="1"></div>`
+    : `<div class="reader-hit left" data-flip="${h.direction === 'rtl' ? 1 : -1}"></div><div class="reader-hit right" data-flip="${h.direction === 'rtl' ? -1 : 1}"></div>`;
+  const st = $('#rStage');
+  if (!st) return;
+  cancelScrollAnim(); stopKeyHold();
+  st.classList.toggle('down', vert);
+  if (vert) {
+    const urls = reader.comic.pageUrls, step = h.pages, groups = [];
+    for (let g = 0; g * step < urls.length; g++) {
+      const pages = [];
+      for (let k = g * step; k < Math.min(urls.length, (g + 1) * step); k++) pages.push(k);
+      groups.push(`<div class="rgroup ${step === 2 ? 'two' : ''}" data-group="${g}">` +
+        pages.map(k => `<div class="rpage"><img src="${esc(urls[k])}" alt="" data-page="${k}" loading="${Math.abs(g - scr.group) <= 1 ? 'eager' : 'lazy'}" decoding="async"></div>`).join('') + '</div>');
+    }
+    st.innerHTML = `<div class="reader-scroll" id="rScroll"><div class="reader-pages col scroll ${step === 2 ? 'two' : 'one'}" id="rPages">${groups.join('')}</div></div>${hits}`;
+    const sc = scrollEl();
+    sc.onscroll = () => { if (!scr.driving && !hold.raf) cancelScrollAnim(); syncVisibleGroup(); };
+    st.querySelectorAll('#rPages img').forEach(im => im.addEventListener('load', scheduleTopRefresh, { once: true }));
+    setScreenHeight(); refreshTops();
+  } else {
+    st.innerHTML = `<div class="reader-pages row ${h.pages === 2 ? 'two' : 'one'}" id="rPages"></div>${hits}`;
+    scr.tops = [];
+  }
+  const hint = $('#rFootHint'); if (hint) hint.textContent = habitDirHint(h.direction) + ' · Esc 退出';
+}
 async function openReader(id, page = 0) {
+  stopAutoRead(); closeMenus();
   const c = await api('/api/comics/' + encodeURIComponent(id));
   if (c.lost || !c.pageUrls?.length) return toast('关联漫画已失联，无法阅读');
-  reader = { comic: c, index: Math.min(page, c.pageUrls.length - 1) };
+  reader = { comic: c, index: 0 };
+  scr.group = 0; scr.tops = []; lastProgressPage = -1; progressAt = 0;
+  wheelState.last = 0; wheelState.accum = 0; wheelState.steps = 0;
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
-    <span class="rspacer"></span><span id="rCount"></span><button id="rFit">适应宽度</button></div>
-    <div class="reader-stage" id="rStage"><img id="rImg" alt=""><div class="reader-hit left" id="rLeft"></div><div class="reader-hit right" id="rRight"></div></div>
-    <div class="reader-foot"><span>← → 翻页 · Esc 退出</span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
+    <span class="rspacer"></span><span id="rCount"></span><button id="rBookmark" title="为当前页添加书签">书签</button><button id="rHabit">习惯</button><button id="rAuto" title="${esc(currentHotkey() ? '自动阅读快捷键：' + hotkeyLabel(currentHotkey()) : '可在设置里配置自动阅读快捷键')}">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
+    <div class="reader-stage" id="rStage"></div>
+    <div class="reader-foot"><span id="rFootHint"></span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
   $('#rBack').onclick = closeReader;
-  $('#rLeft').onclick = () => flip(-1); $('#rRight').onclick = () => flip(1);
+  $('#rStage').onclick = e => {
+    const hit = e.target.closest('.reader-hit'); if (hit) flip(Number(hit.dataset.flip));
+  };
+  $('#rStage').onwheel = e => {
+    if (habit().direction !== 'down') return;
+    e.preventDefault(); onReaderWheel(e);
+  };
   $('#rPage').onchange = e => show(Number(e.target.value) - 1);
   $('#rFit').onclick = () => {
-    const s = $('#rStage'); s.classList.toggle('fit'); s.scrollTop = 0;
+    const s = $('#rStage'); s.classList.toggle('fit');
+    const sc = scrollEl();
+    if (sc) { cancelScrollAnim(); stopKeyHold(); setScreenHeight(); refreshTops(); scrollToGroup(scr.group, 0); }
+    else s.scrollTop = 0;
     $('#rFit').textContent = s.classList.contains('fit') ? '适应屏幕' : '适应宽度';
   };
-  show(reader.index);
+  buildReaderStage();
+  show(page, false, true);
+  applyReaderBg();
 }
-function show(i) {
+function openReaderHabitMenu(btn) {
+  closeMenus();
+  const h = habit(), custom = !!reader?.comic.habitId;
+  const m = document.createElement('div');
+  m.className = 'reader-menu habit-menu';
+  m.innerHTML = `<div class="menu-label">每屏页数</div>
+    <div class="habit-grid">${HABIT_PAGES.map(([id, , name]) => `<button data-habitpages="${id}" class="${String(h.pages) === id ? 'active' : ''}">${name}</button>`).join('')}</div>
+    <div class="menu-label">阅读方向</div>
+    <div class="habit-grid three">${HABIT_DIRS.map(([id, name]) => `<button data-habitdir="${id}" class="${h.direction === id ? 'active' : ''}">${name}</button>`).join('')}</div>
+    <div class="menu-hint">当前：${esc(h.name)}（${custom ? '本部单独设置' : '跟随默认'}）</div>
+    <button id="rHabitReset" ${custom ? '' : 'disabled style="color:#777"'}>恢复默认习惯</button>`;
+  placeReaderMenu(m, btn);
+}
+async function applyComicHabit(id) {
   if (!reader) return;
-  const urls = reader.comic.pageUrls, img = $('#rImg');
-  reader.index = Math.max(0, Math.min(i, urls.length - 1));
-  img.src = urls[reader.index];
-  $('#rCount').textContent = `${reader.index + 1} / ${urls.length}`;
-  $('#rTotal').textContent = `/ ${urls.length}`;
-  $('#rPage').value = reader.index + 1;
-  [urls[reader.index + 1], urls[reader.index - 1]].forEach(u => { if (u) { const x = new Image(); x.src = u; } });
-  api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page: reader.index } }).catch(() => {});
+  const comicId = reader.comic.id;
+  try {
+    const r = await api('/api/comics/' + comicId + '/habit', { method: 'POST', body: { habitId: id } });
+    // 请求期间可能已退出阅读器或打开别的作品，丢弃过期结果
+    if (!reader || reader.comic.id !== comicId) return;
+    reader.comic.habitId = r.habitId || '';
+    buildReaderStage();
+    show(reader.index, false, true);
+    openReaderHabitMenu($('#rHabit'));
+    toast(id ? `本部已设为「${habit().name}」` : '已恢复默认习惯');
+  } catch (e) { toast(e.message); }
 }
-function flip(d) { if (reader) show(reader.index + d); }
+/** 阅读页改习惯时只动一个维度，另一维度沿用当前值。 */
+function habitIdFrom(pages, dir) { return pages + '-' + dir; }
+async function setDefaultHabit(pages, dir) {
+  const cur = habitById(state.boot.settings.defaultHabitId);
+  const id = habitIdFrom(pages || String(cur.pages), dir || cur.direction);
+  if (id === state.boot.settings.defaultHabitId) return;
+  try {
+    const r = await api('/api/settings', { method: 'POST', body: { defaultHabitId: id } });
+    state.boot.settings.defaultHabitId = r.settings.defaultHabitId;
+    const h = habitById(id);
+    $('#habitCurrent').textContent = h.name;
+    document.querySelectorAll('[data-defaulthabitpages]').forEach(b => b.classList.toggle('active', b.dataset.defaulthabitpages === String(h.pages)));
+    document.querySelectorAll('[data-defaulthabitdir]').forEach(b => b.classList.toggle('active', b.dataset.defaulthabitdir === h.direction));
+    toast('默认阅读习惯已设为「' + h.name + '」');
+  } catch (e) { toast(e.message); }
+}
+function openReaderBgMenu(btn) {
+  closeMenus();
+  const s = state.boot.settings, themes = state.boot.readerThemes || [];
+  const m = document.createElement('div');
+  m.className = 'reader-menu';
+  m.innerHTML = `<button id="rBgDefault" class="${!s.readerBgEnabled ? 'active' : ''}"><span class="sw" style="background:${DEFAULT_READER_BG}"></span>默认深色</button>` +
+    themes.map(t => `<button data-readertheme="${esc(t.id)}" class="${s.readerThemeId === t.id ? 'active' : ''}"><span class="sw" style="background:${esc(t.color)}"></span>${esc(t.name)}</button>`).join('') +
+    (themes.length ? '' : '<button style="color:#888" disabled>暂无保存的方案</button>');
+  placeReaderMenu(m, btn);
+}
+/* ---------------- 书签 ---------------- */
+/** 当前屏幕显示的页码范围（双页习惯下为一组）。 */
+function readerPageRange() {
+  const step = habitStep(), last = reader.comic.pageUrls.length - 1;
+  return [reader.index, Math.min(reader.index + step - 1, last)];
+}
+function bookmarksForReader() {
+  if (!reader) return [];
+  const [a, b] = readerPageRange();
+  return (state.boot?.bookmarks || []).filter(x => x.comicId === reader.comic.id && x.page >= a && x.page <= b);
+}
+function updateBookmarkBtn() {
+  const b = $('#rBookmark'); if (!b || !reader) return;
+  const list = bookmarksForReader();
+  b.classList.toggle('active', !!list.length);
+  b.textContent = list.length ? '书签 ✓' : '书签';
+  b.title = list.length ? '书签原因：' + (list[0].reason || '未填写') : '为当前页添加书签';
+}
+/** 书签变更后同步导航计数、阅读器按钮与书签页。 */
+function refreshBookmarks(items) {
+  if (items) state.boot.bookmarks = items;
+  state.boot.stats.bookmarks = (state.boot.bookmarks || []).length;
+  renderNav(); updateBookmarkBtn();
+  if (state.view === 'bookmarks') render();
+}
+function openBookmarkModal() {
+  if (!reader) return;
+  const [a, b] = readerPageRange();
+  const pages = []; for (let i = a; i <= b; i++) pages.push(i);
+  const existing = bookmarksForReader();
+  const find = p => existing.find(x => x.page === p);
+  let sel = existing.length ? existing[0].page : a;
+  modal('书签', `<div class="hint" style="margin:0 0 10px">作品：${esc(reader.comic.title)}</div>
+    <div class="bm-pages">${pages.map(p => `<button class="bm-page" data-bmpage="${p}">第 ${p + 1} 页${find(p) ? ' · 已有书签' : ''}</button>`).join('')}</div>
+    <div class="bm-form"><label>做书签的原因</label><textarea id="bmReason" placeholder="例如：这一页的分镜很棒…"></textarea></div>`,
+    `<button class="btn danger small" id="bmRemove">移除书签</button><span class="spacer"></span>
+     <button class="btn small" data-close>取消</button><button class="btn primary small" id="bmSave">添加书签</button>`, true);
+  const sync = () => {
+    document.querySelectorAll('.bm-page').forEach(el => el.classList.toggle('active', Number(el.dataset.bmpage) === sel));
+    const b = find(sel);
+    $('#bmReason').value = b?.reason || '';
+    $('#bmRemove').disabled = !b;
+    $('#bmSave').textContent = b ? '保存修改' : '添加书签';
+  };
+  document.querySelectorAll('.bm-page').forEach(el => el.onclick = () => { sel = Number(el.dataset.bmpage); sync(); });
+  $('#bmSave').onclick = async () => {
+    try {
+      const r = await api('/api/bookmarks', { method: 'POST', body: { comicId: reader.comic.id, page: sel, reason: $('#bmReason').value.trim() } });
+      closeModal(); refreshBookmarks(r.items);
+      toast(find(sel) ? '书签原因已更新' : `已在第 ${sel + 1} 页添加书签`);
+    } catch (e) { toast(e.message); }
+  };
+  $('#bmRemove').onclick = async () => {
+    const b = find(sel); if (!b) return;
+    try {
+      const r = await api('/api/bookmarks?id=' + encodeURIComponent(b.id), { method: 'DELETE' });
+      closeModal(); refreshBookmarks(r.items); toast('书签已移除');
+    } catch (e) { toast(e.message); }
+  };
+  sync();
+}
+function show(i, fromAuto = false, instant = false) {
+  if (!reader) return;
+  if (habit().direction === 'down') {
+    scrollToGroup(groupStart(i) / habitStep(), instant ? 0 : undefined);
+    if (!fromAuto) interruptAutoRead();
+    return;
+  }
+  const urls = reader.comic.pageUrls, h = habit(), step = h.pages;
+  reader.index = groupStart(i);
+  const pages = step === 1 ? [reader.index] : [reader.index, reader.index + 1].filter(k => k < urls.length);
+  // 从右到左时第一页在右边，因此双页的 DOM 顺序反转
+  const order = h.direction === 'rtl' && step === 2 ? [...pages].reverse() : pages;
+  $('#rPages').innerHTML = order.map(k => `<img src="${esc(urls[k])}" alt="" data-page="${k}">`).join('');
+  $('#rStage').scrollTop = 0;
+  updatePageInfo(reader.index); flushProgress();
+  for (let k = reader.index + step; k < Math.min(urls.length, reader.index + step * 2); k++) { const x = new Image(); x.src = urls[k]; }
+  for (let k = Math.max(0, reader.index - step); k < reader.index; k++) { const x = new Image(); x.src = urls[k]; }
+  if (!fromAuto) interruptAutoRead();
+}
+function flip(d) {
+  if (!reader) return;
+  if (habit().direction === 'down') { interruptAutoRead(); return scrollByGroups(d); }
+  show(reader.index + d * habitStep());
+}
 function closeReader() {
   if (!reader) return;
+  stopAutoRead(); cancelScrollAnim(); stopKeyHold(); closeMenus();
   reader = null; $('#reader').hidden = true; $('#reader').innerHTML = '';
 }
 
 /* ---------------- events ---------------- */
+/** 自动阅读期间任何用户输入都会退出该模式；快捷键由专门的处理器接管。 */
+function onAnyUserAction(e) {
+  if (!autoRead.on || !reader) return;
+  if (e.type === 'keydown' && isHotkeyEvent(e, currentHotkey())) return;
+  const msg = '已进行其他操作，自动阅读已停止';
+  // 开关按钮自行负责启停，否则捕获阶段先停掉后 click 会把它重新开启
+  if (e.target instanceof Element && e.target.closest('#rAutoToggle')) return;
+  // 菜单内部用 halt，避免捕获阶段重建菜单导致随后的 click 丢失
+  if (e.target instanceof Element && e.target.closest('#rAuto,.auto-menu')) haltAutoRead(msg);
+  else stopAutoRead(msg);
+}
+['mousedown', 'touchstart', 'wheel', 'contextmenu', 'keydown'].forEach(t => document.addEventListener(t, onAnyUserAction, true));
 document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
-  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic]');
+  if (t.closest('.reader-menu') && !t.closest('button')) return;
+  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
-  if (btn.dataset.view) return go(btn.dataset.view === 'settings' ? 'settings' : btn.dataset.view);
+  if (btn.dataset.view) return go(btn.dataset.view);
+  if (d.expand) { state.expanded[d.expand] = !state.expanded[d.expand]; return renderNav(); }
+  if ('addcollection' in d) return promptModal('新建收藏夹', '收藏夹名称', '', async v => {
+    try {
+      const r = await api('/api/collections', { method: 'POST', body: { name: v } });
+      state.boot.collections = r.collections; state.expanded.favorites = true;
+      renderNav(); await render(); toast('已创建收藏夹「' + v + '」');
+    } catch (e) { toast(e.message); }
+  });
+  if (d.delcollection) {
+    const c = state.boot.collections.find(x => x.id === d.delcollection);
+    return askConfirm('删除收藏夹', `<div style="font-size:13px;color:#666;line-height:1.9">删除收藏夹「${esc(c?.name || '')}」后，其中的 ${c?.count || 0} 部作品会移回默认收藏夹，作品与评分书评都会保留。</div>`, '删除收藏夹').then(async yes => {
+      if (!yes) return;
+      try { const r = await api('/api/collections?id=' + encodeURIComponent(d.delcollection), { method: 'DELETE' }); state.boot.collections = r.collections; await bootstrap(); if (state.view === 'collection' && state.collectionId === d.delcollection) return go('favorites'); await render(); toast('收藏夹已删除'); }
+      catch (e) { toast(e.message); }
+    });
+  }
+  if (d.folder) { state.expanded.library = true; return go('folder', { folderPath: d.folder }); }
+  if (d.collection) { state.expanded.favorites = true; return go('collection', { collectionId: d.collection }); }
   if (d.back) return go('library');
   if (d.read) return openReader(d.read).catch(x => toast(x.message));
+  if (d.bmread) return openBookmark(d.bmread);
+  if (d.bmedit) return editBookmarkReason(d.bmedit);
+  if (d.bmdel) return deleteBookmark(d.bmdel);
+  if (d.preset) return setReaderColor(d.preset);
+  if (d.deltheme) {
+    const r = await api('/api/reader-themes?id=' + encodeURIComponent(d.deltheme), { method: 'DELETE' });
+    state.boot.readerThemes = r.themes; state.boot.settings.readerThemeId = '';
+    $('#themeList').innerHTML = themeChips(); return toast('方案已删除');
+  }
+  if (d.applytheme || d.readertheme) return applyReaderTheme(d.applytheme || d.readertheme);
+  if (btn.id === 'saveTheme') {
+    const name = $('#themeName').value.trim(); if (!name) return toast('请输入方案名称');
+    try {
+      const r = await api('/api/reader-themes', { method: 'POST', body: { name, color: currentBg() } });
+      state.boot.readerThemes = r.themes;
+      await applyReaderTheme(r.theme.id);
+      $('#themeName').value = '';
+      return toast('方案「' + name + '」已保存');
+    } catch (err) { return toast(err.message); }
+  }
+  if (btn.id === 'rBookmark') return openBookmarkModal();
+  if (btn.id === 'rHabit') return openReaderHabitMenu(btn);
+  if (d.habitpages) return applyComicHabit(habitIdFrom(d.habitpages, habit().direction));
+  if (d.habitdir) return applyComicHabit(habitIdFrom(String(habit().pages), d.habitdir));
+  if (btn.id === 'rHabitReset') return applyComicHabit('');
+  if (d.defaulthabitpages || d.defaulthabitdir) return setDefaultHabit(d.defaulthabitpages, d.defaulthabitdir);
+  if (btn.id === 'rAuto') return openReaderAutoMenu(btn);
+  if (btn.id === 'rAutoToggle') {
+    if (autoRead.on) stopAutoRead('已关闭自动阅读');
+    else { startAutoRead(); toast(`自动阅读已开启，每 ${autoInterval()} 秒翻一页`); }
+    return openReaderAutoMenu($('#rAuto'));
+  }
+  if (d.autointerval) return setAutoInterval(d.autointerval, $('#rAuto'));
+  if (btn.id === 'rAutoApply') return setAutoInterval($('#rAutoCustom').value, $('#rAuto'));
+  if (btn.id === 'rBg') return openReaderBgMenu(btn);
+  if (btn.id === 'rBgDefault') {
+    state.boot.settings.readerBgEnabled = false; state.boot.settings.readerThemeId = '';
+    applyReaderBg(); closeMenus(); persistReaderBg(); return toast('已恢复默认背景');
+  }
   if (d.detail) return go('detail', { comicId: d.detail });
   if (d.delcomic) return deleteComic(d.delcomic);
+  if (d.restore) return restoreRecycle([d.restore]);
+  if (d.purge) return purgeRecycle([d.purge]);
+  if (btn.id === 'restoreAll') return restoreRecycle(state.recycle.items.filter(x => !x.orphan).map(x => x.id));
+  if (btn.id === 'emptyRecycle') return purgeRecycle(null);
   if (d.sel) return toggleSelect(d.sel);
-  if (btn.id === 'manageBtn') return state.selectMode ? exitSelectMode() : enterSelectMode();
+  if (btn.id === 'manageBtn') return state.selectMode && state.selectKind === 'delete' ? exitSelectMode() : enterSelectMode('delete');
+  if (btn.id === 'moveBtn') return state.selectMode && state.selectKind === 'move' ? exitSelectMode() : enterSelectMode('move');
   if (btn.id === 'exitSelect') return exitSelectMode();
   if (btn.id === 'selAll') {
     document.querySelectorAll('.card.selectable').forEach(el => state.selected.add(el.dataset.sel));
     return updateSelectionUI();
   }
   if (btn.id === 'delSelected') return deleteSelected();
+  if (btn.id === 'moveSelected') return moveSelected();
   if (d.chapter !== undefined) return openReader(state.detail.id, Number(d.chapter)).catch(x => toast(x.message));
-  if (d.fav) { await api(`/api/comics/${d.fav}/favorite`, { method: 'POST', body: {} }); return bootstrap(); }
+  if (d.fav) return toggleFavorite(d.fav, e);
   if (d.like) { await api(`/api/comics/${d.like}/like`, { method: 'POST', body: {} }); return render(); }
   if (d.star) { await api(`/api/comics/${state.detail.id}/rate`, { method: 'POST', body: { score: Number(d.star) } }); return render(); }
   if (d.delreview) { await api(`/api/comics/${state.detail.id}/review/${d.delreview}`, { method: 'DELETE' }); return render(); }
@@ -578,6 +1508,9 @@ document.addEventListener('click', async e => {
   if (btn.id === 'sameTag') return go('tag', { tag: state.detail.tags[0] });
   if (btn.id === 'importMeta') return importMeta();
   if (btn.id === 'saveName') { await api('/api/user', { method: 'POST', body: { name: $('#setName').value.trim() || '本地用户' } }); await bootstrap(); return toast('已保存'); }
+  if (btn.id === 'setHotkey') { hotkeyCapture = true; return renderHotkeySetting(); }
+  if (btn.id === 'hotkeyDefault') { hotkeyCapture = false; return saveAutoHotkey(DEFAULT_AUTO_HOTKEY); }
+  if (btn.id === 'hotkeyClear') { hotkeyCapture = false; return saveAutoHotkey(''); }
   if (btn.id === 'saveSettings') {
     await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim(), perRow: Number($('#setPerRow').value) } });
     await bootstrap(); return toast('设置已保存');
@@ -596,6 +1529,17 @@ function importMeta() {
   };
 }
 document.addEventListener('change', async e => {
+  if (e.target.id === 'moveTargetSel') { state.moveTarget = e.target.value; return; }
+  if (e.target.id === 'setReaderBgOn') {
+    state.boot.settings.readerBgEnabled = e.target.checked; state.boot.settings.readerThemeId = '';
+    paintColorPicker(); applyReaderBg(); $('#themeList').innerHTML = themeChips(); persistReaderBg(); return;
+  }
+  if (e.target.id === 'cpHex') {
+    let v = e.target.value.trim(); if (v && !v.startsWith('#')) v = '#' + v;
+    if (/^#[0-9a-f]{6}$/i.test(v)) setReaderColor(v);
+    else { toast('颜色格式应为 #RRGGBB'); e.target.value = currentBg().toUpperCase(); }
+    return;
+  }
   if (e.target.id !== 'setPerRow') return;
   try {
     await api('/api/settings', { method: 'POST', body: { perRow: Number(e.target.value) } });
@@ -612,17 +1556,53 @@ $('#searchInput').addEventListener('input', e => {
   }, 220);
 });
 document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target instanceof Element && e.target.id === 'rAutoCustom') {
+    e.preventDefault(); return setAutoInterval(e.target.value, $('#rAuto'));
+  }
+  if (!$('#overlay').hidden) { // 书签等弹窗打开时不响应阅读器快捷键
+    if (e.key === 'Escape') { closeModal(); closeMenus(); }
+    return;
+  }
   if (reader) {
-    if (e.key === 'Escape') closeReader();
-    else if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); flip(1); }
-    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); flip(-1); }
-    else if (e.key === 'Home') show(0);
-    else if (e.key === 'End') show(reader.comic.pageUrls.length - 1);
+    if (e.target instanceof Element && e.target.closest('input')) return;
+    if (isHotkeyEvent(e, currentHotkey())) {
+      e.preventDefault();
+      if (!e.repeat) {
+        const was = autoRead.on;
+        startAutoRead();
+        toast(was ? '自动阅读已重新开始' : `自动阅读已开启，每 ${autoInterval()} 秒翻一页`);
+      }
+      return;
+    }
+    if (e.key === 'Escape') return closeReader();
+    const dir = habit().direction, key = e.key;
+    const next = dir === 'rtl' ? ['ArrowLeft', 'PageUp', ' ']
+      : dir === 'down' ? ['ArrowDown', 'PageDown', ' ', 'ArrowRight']
+        : ['ArrowRight', 'PageDown', ' '];
+    const prev = dir === 'rtl' ? ['ArrowRight', 'PageDown']
+      : dir === 'down' ? ['ArrowUp', 'PageUp', 'ArrowLeft']
+        : ['ArrowLeft', 'PageUp'];
+    if (next.includes(key) || prev.includes(key)) {
+      e.preventDefault();
+      const d = next.includes(key) ? 1 : -1;
+      if (habit().direction === 'down') { if (!e.repeat) startKeyHold(d); }
+      else flip(d);
+      return;
+    }
+    if (key === 'Home') show(0);
+    else if (key === 'End') show(reader.comic.pageUrls.length - 1);
     return;
   }
   if (e.key === 'Escape') { closeModal(); closeMenus(); }
 });
 $('#overlay').addEventListener('click', e => { if (e.target.id === 'overlay') closeModal(); });
+document.addEventListener('keyup', e => {
+  if (hold.dir && ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'ArrowLeft', 'ArrowRight'].includes(e.key)) stopKeyHold();
+});
+window.addEventListener('blur', stopKeyHold);
+window.addEventListener('resize', () => {
+  if (reader && habit().direction === 'down') { setScreenHeight(); refreshTops(); scrollToGroup(scr.group, 0); }
+});
 window.addEventListener('hashchange', () => { applyHash(); renderNav(); render(); });
 
 bootstrap().catch(e => { $('#content').innerHTML = `<div class="empty">初始化失败：${esc(e.message)}</div>`; });
