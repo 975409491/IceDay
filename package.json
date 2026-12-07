@@ -1,8 +1,8 @@
 {
-  "name": "manga-shelf",
+  "name": "chastestorage",
   "version": "0.11.0",
   "private": true,
-  "description": "MangaShelf - a lightweight local comic reader and library manager",
+  "description": "ChasteStorage - a lightweight local comic reader and library manager",
   "main": "desktop/main.js",
   "scripts": {
     "start": "electron .",
