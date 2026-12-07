@@ -6,9 +6,20 @@ const store = require('./store');
 const { scanRoot, browseFolders, collectPages } = require('./scanner');
 const { comicFromEntry, applyMetadata, enrich, parseMetadataHtml } = require('./metadata');
 const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, naturalCompare } = require('./util');
-const { recycleIds, DELETE_DIR } = require('./recycle');
+const { recycleIds, listRecycle, restoreIds, purgeIds, DELETE_DIR } = require('./recycle');
 
 const previewRoots = new Set();
+
+/** 作品是否属于某个书库根目录。 */
+function collectionsPayload() {
+  return store.collections.map(c => ({ ...c, count: store.comics.filter(x => x.favorite && (x.collectionId || 'default') === c.id).length }));
+}
+
+function inFolder(c, root) {
+  const p = (c.folderRoot || path.dirname(c.path || '') || '').toLowerCase();
+  const r = root.toLowerCase();
+  return p === r || p.startsWith(r + path.sep) || (c.path || '').toLowerCase().startsWith(r + path.sep);
+}
 
 function publicComic(c, withPages = false) {
   const o = Object.assign({}, c);
@@ -49,8 +60,12 @@ function queryComics(params) {
   const tag = params.get('tag') || '';
   const author = params.get('author') || '';
   const fav = params.get('favorite');
+  const collection = params.get('collection') || '';
+  const folder = params.get('folder') || '';
   const tagMode = params.get('tagMode') || 'comic';
   if (q) list = list.filter(c => matchQuery(c, q));
+  if (collection) list = list.filter(c => c.favorite && (c.collectionId || 'default') === collection);
+  if (folder) list = list.filter(c => inFolder(c, folder));
   if (tag) {
     list = list.filter(c => tagMode === 'shelf'
       ? (c.shelfTags || []).some(t => t.toLowerCase() === tag.toLowerCase())
@@ -77,13 +92,16 @@ async function handle(req, res, u) {
 
   if (p === '/api/bootstrap' && method === 'GET') {
     return sendJson(res, 200, {
-      folders: store.folders, shelfTags: store.shelfTags, facets: store.facets(),
+      folders: store.folders.map(f => ({ ...f, name: path.basename(f.path), count: store.comics.filter(c => inFolder(c, f.path)).length })),
+      collections: collectionsPayload(),
+      shelfTags: store.shelfTags, facets: store.facets(),
       user: store.data.user, settings: store.settings,
       stats: {
         comics: store.comics.length,
         pages: store.comics.reduce((s, c) => s + c.pageCount, 0),
         favorites: store.comics.filter(c => c.favorite).length,
         lost: store.comics.filter(c => c.lost).length,
+        recycleCount: listRecycle().count,
         deleteDir: DELETE_DIR,
         reviews: store.comics.reduce((s, c) => s + (c.reviews || []).length, 0),
         rated: store.comics.filter(c => c.rating > 0).length
@@ -128,6 +146,20 @@ async function handle(req, res, u) {
     });
   }
 
+  if (p === '/api/comics/move' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    const col = store.collection(String(body.collectionId || ''));
+    if (!col) return sendJson(res, 400, { error: '目标收藏夹不存在' });
+    const titles = [], failed = [];
+    for (const id of ids) {
+      const c = store.comic(id);
+      if (!c || !c.favorite || c.lost) { failed.push({ id, title: c?.title || '', error: '作品未收藏或已失联' }); continue; }
+      c.collectionId = col.id; titles.push(c.title);
+    }
+    if (titles.length) store.save();
+    return sendJson(res, 200, { moved: titles.length, titles, failed, collectionId: col.id });
+  }
+
   const detail = p.match(/^\/api\/comics\/([^/]+)$/);
   if (detail && method === 'GET') {
     const c = store.comic(decodeURIComponent(detail[1]));
@@ -154,7 +186,7 @@ async function handle(req, res, u) {
     const titles = [];
     for (const id of ids) {
       const c = store.comic(id);
-      if (c && c.favorite) { c.favorite = false; titles.push(c.title); }
+      if (c && c.favorite) { c.favorite = false; delete c.collectionId; titles.push(c.title); }
     }
     if (titles.length) store.save();
     return sendJson(res, 200, { unfavorited: titles.length, titles });
@@ -163,6 +195,18 @@ async function handle(req, res, u) {
   if (p === '/api/comics/recycle' && method === 'POST') {
     const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
     return sendJson(res, 200, recycleIds(ids));
+  }
+
+  if (p === '/api/recycle' && method === 'GET') {
+    return sendJson(res, 200, listRecycle());
+  }
+  if (p === '/api/recycle/restore' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    return sendJson(res, 200, restoreIds(ids));
+  }
+  if (p === '/api/recycle/purge' && method === 'POST') {
+    const ids = Array.isArray(body.ids) && body.ids.length ? body.ids.map(String) : null;
+    return sendJson(res, 200, purgeIds(ids));
   }
 
   const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|progress|refresh|shelfTag)$/);
@@ -179,7 +223,13 @@ async function handle(req, res, u) {
       c.reviews.unshift({ id: idFrom(nowISO() + Math.random()), text, score: Number(body.score) || c.rating || 0, createdAt: nowISO() });
       if (body.score) c.rating = Math.max(0, Math.min(5, Number(body.score)));
     } else if (what === 'favorite') {
-      c.favorite = body.value === undefined ? !c.favorite : !!body.value;
+      const on = body.value === undefined ? !c.favorite : !!body.value;
+      if (on && c.lost) return sendJson(res, 400, { error: '失联作品无法收藏' });
+      c.favorite = on;
+      if (on) {
+        const want = String(body.collectionId || c.collectionId || 'default');
+        c.collectionId = store.collection(want) ? want : 'default';
+      } else delete c.collectionId;
     } else if (what === 'like') {
       c.liked = body.value === undefined ? !c.liked : !!body.value;
     } else if (what === 'meta') {
@@ -286,6 +336,19 @@ async function handle(req, res, u) {
     store.data.folders = store.folders.filter(f => f.path.toLowerCase() !== root.toLowerCase());
     store.save();
     return sendJson(res, 200, { removed: before - store.comics.length });
+  }
+
+  if (p === '/api/collections' && method === 'POST') {
+    try { store.addCollection(body.name); } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    return sendJson(res, 200, { collections: collectionsPayload() });
+  }
+  if (p === '/api/collections/rename' && method === 'POST') {
+    try { store.renameCollection(String(body.id || ''), body.name); } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    return sendJson(res, 200, { collections: collectionsPayload() });
+  }
+  if (p === '/api/collections' && method === 'DELETE') {
+    try { return sendJson(res, 200, { movedBack: store.removeCollection(String(u.searchParams.get('id') || '')), collections: collectionsPayload() }); }
+    catch (e) { return sendJson(res, 400, { error: e.message }); }
   }
 
   if (p === '/api/shelf-tags' && method === 'POST') {
