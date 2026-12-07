@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MangaShelf</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">MangaShelf</div>
+    <button class="hamburger" id="hamburger" title="收起/展开侧栏" aria-label="菜单">
+      <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <nav class="nav-main" id="navMain"></nav>
+    <div class="side-section" id="tagSection">
+      <div class="side-head"><span>我的标签</span><button class="mini-add" id="addTagBtn" title="添加标签">+</button></div>
+      <div class="tag-list" id="tagList"></div>
+    </div>
+    <div class="side-bottom">
+      <button class="nav-item" data-view="settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.5 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.5a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.5 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.36.4.67.74.87.3.17.64.26 1 .26H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.13z"/></svg>
+        <span>设置</span>
+      </button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="search-wrap">
+        <input id="searchInput" class="search" type="search" placeholder="搜索" autocomplete="off">
+        <svg class="search-icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+      </div>
+      <div class="top-actions">
+        <button class="tool" id="sortBtn">
+          <svg viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg><span>排序</span>
+        </button>
+        <span class="sep-chevron">›</span>
+        <button class="tool" id="refreshBtn">
+          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6"/><path d="M20 4v7h-7"/></svg><span>刷新</span>
+        </button>
+        <button class="tool" id="addBtn">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>添加</span>
+        </button>
+        <span class="sep-chevron">›</span>
+        <span class="divider"></span>
+        <button class="avatar-btn" id="avatarBtn" title="个人中心"><span class="avatar" id="avatar">本</span></button>
+      </div>
+      <button class="add-library" id="addLibraryBtn"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>添加书库</button>
+    </header>
+
+    <section class="content" id="content"></section>
+  </main>
+</div>
+
+<div class="overlay" id="overlay" hidden></div>
+<div class="reader" id="reader" hidden></div>
+<div id="toast" class="toast" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
