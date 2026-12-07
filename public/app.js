@@ -30,7 +30,7 @@ const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added',
   boot: null, home: null, comics: [], total: 0, detail: null, profile: null,
   showAllTags: false, sidebar: false,
-  selectMode: false, selected: new Set(), randomRefresh: false
+  selectMode: false, selected: new Set(), randomRefresh: false, randomPool: null
 };
 
 /* ---------------- bootstrap / navigation ---------------- */
@@ -85,7 +85,11 @@ function applyPerRow() {
 /** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
 async function loadHome() {
   const h = await api('/api/home');
-  if (!state.randomRefresh && state.home?.random) h.random = state.home.random;
+  // 随机池只在「刷新 / 换一批」时重新抽取；改本数时只从同一批里取前 N 部
+  if (!state.randomRefresh && state.randomPool?.length) h.random = state.randomPool;
+  state.randomPool = h.random;
+  const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  h.random = h.random.slice(0, per);
   state.home = h; state.randomRefresh = false;
 }
 async function render() {
@@ -127,9 +131,16 @@ function card(c) {
     <div class="card-sub">${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
 }
+/** 网格列数：列表够长时固定为「每行本数」；不足一行则按实际数量铺满，避免右侧空白。
+ *  单个卡片有最大宽度上限，防止分组只有一两部时封面被拉得过大。 */
+function gridOpen(list) {
+  const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  const n = Math.max(1, Math.min(list.length, per));
+  return `<div class="grid" style="--cols:${n};max-width:${n * 480 + (n - 1) * 20}px">`;
+}
 function section(title, list, extra = '') {
   if (!list?.length) return '';
-  return `<div class="section"><h2>${title}${extra}</h2><div class="grid">${list.map(card).join('')}</div></div>`;
+  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen(list)}${list.map(card).join('')}</div></div>`;
 }
 function viewHome() {
   const h = state.home;
@@ -145,7 +156,7 @@ function viewGrid() {
   if (state.q) sub.push('关键词「' + state.q + '」');
   sub.push(state.total + ' 部作品');
   const body = state.comics.length
-    ? `<div class="grid">${state.comics.map(card).join('')}</div>`
+    ? `${gridOpen(state.comics)}${state.comics.map(card).join('')}</div>`
     : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
   return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${body}`;
 }
@@ -398,7 +409,7 @@ function viewSettings() {
   return `<div class="page-head"><h1>设置</h1></div>
   <div class="form-row"><label>显示名称</label><input type="text" id="setName" value="${esc(state.profile.user.name)}"><button class="btn small" id="saveName">保存</button></div>
   <div class="form-row"><label>每行本数</label><select id="setPerRow">${Array.from({length:11},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===(Number(s.perRow)||8)?'selected':''}>${n} 本</option>`).join('')}</select>
-    <span class="hint" style="margin:0">封面随本数自动调整大小，默认 8 本</span></div>
+    <span class="hint" style="margin:0">选择后立即生效；封面等比缩放，默认 8 本</span></div>
   <label class="opt-row"><input type="checkbox" id="setOnline" ${s.onlineMetadata ? 'checked' : ''}>默认启用在线元数据（添加书库时仍可单独选择）</label>
   <div class="form-row"><label>站点地址</label><input type="text" id="setBase" value="${esc(s.metadataBaseUrl || 'https://18comic.vip')}"></div>
   <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
@@ -512,7 +523,7 @@ document.addEventListener('click', async e => {
   if (btn.id === 'avatarBtn') return go('profile');
   if (btn.id === 'refreshBtn') { state.randomRefresh = true; return bootstrap(); }
   if (btn.id === 'sortBtn') return openSortMenu();
-  if (btn.id === 'reroll') { state.home.random = (await api('/api/comics?sort=random')).items.slice(0, 6); return render(); }
+  if (btn.id === 'reroll') { state.randomPool = (await api('/api/comics?sort=random')).items.slice(0, 12); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
   if (btn.id === 'toggleTags') { state.showAllTags = !state.showAllTags; return render(); }
   if (btn.id === 'jumpReview') { $('#reviewText')?.focus(); $('#reviewText')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
@@ -541,6 +552,13 @@ function importMeta() {
     } catch (e) { toast(e.message); }
   };
 }
+document.addEventListener('change', async e => {
+  if (e.target.id !== 'setPerRow') return;
+  try {
+    await api('/api/settings', { method: 'POST', body: { perRow: Number(e.target.value) } });
+    await bootstrap(); toast('每行本数已更新');
+  } catch (err) { toast(err.message); }
+});
 let searchTimer;
 $('#searchInput').addEventListener('input', e => {
   clearTimeout(searchTimer);
