@@ -75,6 +75,10 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .card-detail{position:absolute;right:6px;bottom:6px;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:11px;color:#666;padding:3px 6px;opacity:0;transition:opacity .15s}
 .card:hover .card-detail{opacity:1}
 .card-detail:hover{color:var(--accent);border-color:var(--accent)}
+.card-fav{position:absolute;right:31px;top:6px;width:20px;height:20px;line-height:17px;text-align:center;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:15px;color:#999;opacity:0;transition:opacity .15s}
+.card:hover .card-fav,.card-fav.on{opacity:1}
+.card-fav.on{color:#e05561;border-color:#f3c9cd}
+.card-fav:hover{color:#e05561;border-color:#e05561}
 .card-del{position:absolute;right:6px;top:6px;width:20px;height:20px;line-height:18px;text-align:center;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:15px;color:#999;opacity:0;transition:opacity .15s}
 .card:hover .card-del{opacity:1}
 .card-del:hover{color:#d9534f;border-color:#d9534f}
