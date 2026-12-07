@@ -38,7 +38,7 @@ async function bootstrap() {
   state.boot = await api('/api/bootstrap');
   const name = state.boot.user.name || '本地用户';
   $('#avatar').textContent = name.slice(0, 1).toUpperCase();
-  applyHash(); renderNav(); renderTags();
+  applyPerRow(); applyHash(); renderNav(); renderTags();
   await render();
 }
 function applyHash() {
@@ -77,6 +77,11 @@ function renderTags() {
     : '<span class="tag-empty">暂无标签</span>';
 }
 
+/** 每行本数决定列数与封面大小：列数少 → 卡片宽 → 封面按比例放大。 */
+function applyPerRow() {
+  const n = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  document.documentElement.style.setProperty('--cols', n);
+}
 /** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
 async function loadHome() {
   const h = await api('/api/home');
@@ -392,6 +397,8 @@ function viewSettings() {
   const s = state.boot.settings;
   return `<div class="page-head"><h1>设置</h1></div>
   <div class="form-row"><label>显示名称</label><input type="text" id="setName" value="${esc(state.profile.user.name)}"><button class="btn small" id="saveName">保存</button></div>
+  <div class="form-row"><label>每行本数</label><select id="setPerRow">${Array.from({length:11},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===(Number(s.perRow)||8)?'selected':''}>${n} 本</option>`).join('')}</select>
+    <span class="hint" style="margin:0">封面随本数自动调整大小，默认 8 本</span></div>
   <label class="opt-row"><input type="checkbox" id="setOnline" ${s.onlineMetadata ? 'checked' : ''}>默认启用在线元数据（添加书库时仍可单独选择）</label>
   <div class="form-row"><label>站点地址</label><input type="text" id="setBase" value="${esc(s.metadataBaseUrl || 'https://18comic.vip')}"></div>
   <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
@@ -518,7 +525,7 @@ document.addEventListener('click', async e => {
   if (btn.id === 'importMeta') return importMeta();
   if (btn.id === 'saveName') { await api('/api/user', { method: 'POST', body: { name: $('#setName').value.trim() || '本地用户' } }); await bootstrap(); return toast('已保存'); }
   if (btn.id === 'saveSettings') {
-    await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim() } });
+    await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim(), perRow: Number($('#setPerRow').value) } });
     await bootstrap(); return toast('设置已保存');
   }
 });
