@@ -1,7 +1,8 @@
-/* ChasteStorage v0.14 — 原生前端 */
+/* ChasteStorage v0.16 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
+const pathName = p => String(p || '').split(/[\\/]/).filter(Boolean).pop() || '';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const api = async (url, opts = {}) => {
   const r = await fetch(url, {
@@ -23,14 +24,16 @@ const ic = {
   lib: '<svg viewBox="0 0 24 24"><path d="M4 4h5v16H4zM10 4h4v16h-4zM15.5 5l4.5 15h-3l-4-14z"/></svg>',
   fav: '<svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>',
   user: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>'
 };
 
 const state = {
-  view: 'home', tag: '', comicId: '', q: '', sort: 'added',
-  boot: null, home: null, comics: [], total: 0, detail: null, profile: null,
-  showAllTags: false, sidebar: false,
-  selectMode: false, selected: new Set(), randomRefresh: false, randomPoolIds: null
+  view: 'home', tag: '', comicId: '', q: '', sort: 'added', folderPath: '', collectionId: '',
+  boot: null, home: null, comics: [], total: 0, detail: null, profile: null, recycle: null,
+  showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
+  selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
+  moveTarget: 'default'
 };
 
 /* ---------------- bootstrap / navigation ---------------- */
@@ -43,32 +46,47 @@ async function bootstrap() {
 }
 function applyHash() {
   const [v, arg] = location.hash.replace(/^#/, '').split('/');
-  if (!['home', 'library', 'favorites', 'profile', 'settings', 'tag', 'detail'].includes(v)) return;
-  Object.assign(state, { view: v, comicId: '', tag: '' });
+  if (!['home', 'library', 'favorites', 'profile', 'settings', 'tag', 'detail', 'recycle', 'folder', 'collection'].includes(v)) return;
+  Object.assign(state, { view: v, comicId: '', tag: '', folderPath: '', collectionId: '' });
   if (v === 'tag') state.tag = decodeURIComponent(arg || '');
   if (v === 'detail') state.comicId = arg || '';
+  if (v === 'folder') state.folderPath = decodeURIComponent(arg || '');
+  if (v === 'collection') state.collectionId = arg || '';
 }
 function updateHash() {
   const v = state.view;
-  const h = v === 'tag' ? '#tag/' + encodeURIComponent(state.tag)
-    : v === 'detail' ? '#detail/' + state.comicId : '#' + v;
+  const h = ['tag', 'detail', 'folder', 'collection'].includes(v)
+    ? '#' + v + '/' + encodeURIComponent(v === 'tag' ? state.tag : v === 'detail' ? state.comicId : v === 'folder' ? state.folderPath : state.collectionId)
+    : '#' + v;
   if (location.hash !== h) history.replaceState(null, '', h);
 }
 function go(view, extra = {}) {
-  Object.assign(state, { view, comicId: '', tag: '', ...extra });
+  Object.assign(state, { view, comicId: '', tag: '', folderPath: '', collectionId: '', ...extra });
   $('#overlay').hidden = true;
   updateHash(); renderNav(); render();
 }
 function renderNav() {
-  const b = state.boot || { stats: {} };
-  const items = [
-    ['home', '首页', ic.home, ''],
-    ['library', '本地库', ic.lib, b.stats.comics || 0],
-    ['favorites', '收藏夹', ic.fav, b.stats.favorites || 0],
-    ['profile', '个人中心', ic.user, '']
-  ];
-  $('#navMain').innerHTML = items.map(([v, label, icon, count]) =>
-    `<button class="nav-item ${state.view === v ? 'active' : ''}" data-view="${v}">${icon}<span>${label}</span>${count ? `<span class="badge">${count}</span>` : ''}</button>`).join('');
+  const b = state.boot || { stats: {}, folders: [], collections: [] };
+  const folders = b.folders || [], collections = b.collections || [];
+  const big = (v, label, icon, count, extra = '') => {
+    const group = (v === 'library' || v === 'favorites') ? v : '';
+    return `<div class="nav-row"><button class="nav-item" data-view="${v}">${icon}<span>${label}</span>${count ? `<span class="badge">${count}</span>` : ''}</button>` +
+      (group ? `<button class="nav-expand ${state.expanded[group] ? 'open' : ''}" data-expand="${group}" title="展开/收起">›</button>` : '') +
+      extra + '</div>';
+  };
+  const subs = (group, html) => state.expanded[group] ? `<div class="nav-subs">${html}</div>` : '';
+  const folderItems = folders.length ? folders.map(f =>
+    `<button class="nav-item nav-sub ${state.view === 'folder' && state.folderPath === f.path ? 'active' : ''}" data-folder="${esc(f.path)}" title="${esc(f.path)}">${ic.folder}<span>${esc(f.name)}</span><span class="badge">${f.count}</span></button>`).join('')
+    : '<div class="nav-empty">尚未添加书库</div>';
+  const collItems = collections.map(c =>
+    `<button class="nav-item nav-sub ${state.view === 'collection' && state.collectionId === c.id ? 'active' : ''}" data-collection="${esc(c.id)}">${ic.fav}<span>${esc(c.name)}</span><span class="badge">${c.count}</span>` +
+    (c.builtin ? '' : `<span class="nav-del" data-delcollection="${esc(c.id)}" title="删除收藏夹">×</span>`) + '</button>').join('');
+  $('#navMain').innerHTML =
+    big('home', '首页', ic.home, '') +
+    big('library', '本地库', ic.lib, b.stats.comics || 0) + subs('library', folderItems) +
+    big('favorites', '收藏夹', ic.fav, b.stats.favorites || 0, '<button class="nav-plus" data-addcollection title="新建收藏夹">+</button>') + subs('favorites', collItems) +
+    big('recycle', '回收站', ic.trash, b.stats.recycleCount ?? b.stats.lost ?? 0);
+  document.querySelectorAll('.nav-item[data-view]').forEach(el => el.classList.toggle('active', el.dataset.view === state.view));
 }
 function renderTags() {
   const tags = state.boot?.shelfTags || [];
@@ -96,14 +114,18 @@ async function render() {
   const v = state.view;
   const content = $('#content');
   if (v !== 'reader') closeReader();
+  if (v === 'recycle' && state.selectMode) { state.selectMode = false; state.selected.clear(); }
   try {
     if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
+    else if (v === 'recycle') { state.recycle = await api('/api/recycle'); content.innerHTML = viewRecycle(); }
     else if (v === 'detail') { state.detail = await api('/api/comics/' + encodeURIComponent(state.comicId)); content.innerHTML = viewDetail(); }
     else if (v === 'profile' || v === 'settings') { state.profile = await api('/api/profile'); content.innerHTML = v === 'profile' ? viewProfile() : viewSettings(); }
     else {
       const params = new URLSearchParams({ sort: state.sort });
       if (state.q) params.set('q', state.q);
       if (v === 'favorites') params.set('favorite', 'true');
+      if (v === 'collection') params.set('collection', state.collectionId);
+      if (v === 'folder') params.set('folder', state.folderPath);
       if (v === 'tag') { params.set('tag', state.tag); params.set('tagMode', 'comic'); }
       const r = await api('/api/comics?' + params);
       state.comics = r.items; state.total = r.total;
@@ -112,14 +134,15 @@ async function render() {
   } catch (e) { content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
   content.scrollTop = 0;
   $('#content').classList.toggle('select-mode', state.selectMode);
-  $('#manageBtn').classList.toggle('active-mode', state.selectMode);
-  if (state.selectMode) content.insertAdjacentHTML('afterbegin', deleteBar());
+  $('#manageBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'delete');
+  $('#moveBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'move');
+  if (state.selectMode) content.insertAdjacentHTML('afterbegin', state.selectKind === 'move' ? moveBar() : deleteBar());
   renderTags();
 }
 
 function card(c) {
   const sub = c.tags?.[0] || '';
-  const sel = state.selectMode && !c.lost;
+  const sel = state.selectMode && !c.lost && (state.selectKind !== 'move' || c.favorite);
   const attrs = c.lost ? '' : (sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`);
   const cover = c.lost ? '<div class="lost-cover"><span>关联漫画已失联</span></div>'
     : (c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>');
@@ -154,7 +177,9 @@ function viewHome() {
     section('随机推荐', h.random, '<button class="more" id="reroll">换一批 ↻</button>') + section('最近添加', h.newlyAdded);
 }
 function viewGrid() {
-  const titles = { library: '本地库', favorites: '收藏夹', search: '搜索结果', tag: '标签：' + state.tag, settings: '设置' };
+  const titles = { library: '本地库', favorites: '收藏夹', search: '搜索结果', tag: '标签：' + state.tag, settings: '设置',
+    folder: state.boot?.folders?.find(f => f.path === state.folderPath)?.name || pathName(state.folderPath),
+    collection: state.boot?.collections?.find(c => c.id === state.collectionId)?.name || '收藏夹' };
   const sub = [];
   if (state.q) sub.push('关键词「' + state.q + '」');
   sub.push(state.total + ' 部作品');
@@ -162,6 +187,32 @@ function viewGrid() {
     ? `${gridOpen(state.comics)}${state.comics.map(card).join('')}</div>`
     : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
   return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${body}`;
+}
+function viewRecycle() {
+  const r = state.recycle;
+  const rows = r.items.map(it => {
+    const meta = [
+      it.code ? '禁漫号 ' + it.code : '',
+      it.recycledAt ? '移入 ' + it.recycledAt.slice(0, 10) : '',
+      it.orphan ? 'delete/ 中的文件夹（无作品记录）'
+        : [it.pageCount + ' 页', it.rating ? '评分 ' + it.rating + '★' : '', it.reviews ? it.reviews + ' 条书评' : ''].filter(Boolean).join(' · '),
+      it.originalPath ? '原位置 ' + it.originalPath : ''
+    ].filter(Boolean).join(' · ');
+    return `<div class="recycle-row">
+      <div class="pinfo"><div class="ptitle">${esc(it.title)}${it.orphan ? ' <span class="rbadge">无记录</span>' : ''}</div>
+        <div class="pmeta">${esc(meta)}</div>
+        ${it.folderExists ? '' : '<div class="rwarn">回收站里的文件夹已不存在，仍可移除记录</div>'}</div>
+      ${it.orphan ? '' : `<button class="btn small" data-detail="${esc(it.id)}">详情</button>`}
+      <button class="btn small" data-restore="${esc(it.id)}" ${it.orphan ? 'disabled' : ''}>还原</button>
+      <button class="btn small danger" data-purge="${esc(it.id)}">彻底删除</button></div>`;
+  }).join('');
+  const body = r.items.length ? `<div class="recycle-list">${rows}</div>`
+    : '<div class="empty"><span class="big">◫</span>回收站是空的<br>删除作品时，本地文件夹会移到这里</div>';
+  return `<div class="page-head"><h1>回收站</h1><span class="sub">${r.count} 个条目 · 文件夹位于 delete/</span></div>
+    <div class="recycle-bar"><span>移入回收站的作品仍保留书名、评分与书评；「还原」放回原书库，「彻底删除」或「清空回收站」会真正删掉文件夹和记录，释放磁盘空间。</span>
+      <span class="spacer"></span>
+      <button class="btn small" id="restoreAll" ${r.items.some(x => !x.orphan) ? '' : 'disabled'}>全部还原</button>
+      <button class="btn small danger-solid" id="emptyRecycle" ${r.count ? '' : 'disabled'}>清空回收站</button></div>${body}`;
 }
 function viewProfile() {
   const p = state.profile;
@@ -182,7 +233,7 @@ function viewDetail() {
     `<span class="chip add" data-addfield="${kind}">+</span>`;
   const dateLine = `上架日期：${c.publishDate || c.addedAt?.slice(0, 10) || '—'} · 页数 ${c.pageCount} · ${c.views || 0} 次阅读 · ${c.code || '无禁漫号'}`;
   return `<button class="detail-back" data-back>‹ 返回</button><div class="detail-title" style="margin-bottom:14px">${esc(c.title)}</div>
-  ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。把文件夹放回原书库并重新「+ 添加」即可恢复关联。</div>` : ''}
+  ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。可在左栏「回收站」一键还原，或彻底清空释放磁盘空间。</div>` : ''}
   <div class="detail">
     <div class="detail-cover">${c.lost ? '<div class="detail-lost">关联漫画已失联</div>' : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '')}
       <div class="cover-foot">${esc(c.folderName)}<br>本地路径：${esc(c.path)}<br>${c.chapters?.length || 1} 个章节 · 共 ${c.pageCount} 页
@@ -244,7 +295,7 @@ function promptModal(title, label, value, onOk) {
 }
 
 /* ---------------- 添加（系统原生选择器） ---------------- */
-function closeMenus() { document.querySelector('.menu')?.remove(); document.querySelector('.add-menu')?.remove(); }
+function closeMenus() { document.querySelectorAll('.menu,.add-menu,.fav-menu').forEach(x => x.remove()); }
 function openAddMenu() {
   closeMenus();
   const m = document.createElement('div');
@@ -303,7 +354,7 @@ function askDuplicate(n) {
 }
 
 /* ---------------- 删除 / 取消收藏 / 回收站 ---------------- */
-const RECYCLE_HINT = '如果不希望删除的本子占据本地内存，请手动选择清空回收站（项目目录下的 delete 文件夹）。';
+const RECYCLE_HINT = '如果不希望删除的本子占据本地内存，请到左栏「回收站」清空；也可以在那里一键还原作品。';
 function knownComic(id) {
   const pools = [state.comics, state.detail?.id === id ? [state.detail] : [],
     ...Object.values(state.home || {}).filter(Array.isArray), state.profile?.favorites || []];
@@ -353,7 +404,7 @@ async function applyRemove(ids, action) {
     if (moved) parts.push(`已移入回收站 <b>${moved}</b> 部，评分与书评保留`);
     if (failed.length) parts.push(`<span style="color:#d9534f">${failed.length} 部失败：${esc(failed.map(f => f.title + '(' + f.error + ')').join('；'))}</span>`);
     modal('操作完成', `<div class="hint" style="margin:0 0 8px;font-size:13px">${parts.join('<br>')}</div>` +
-      (moved ? `<div class="hint">${RECYCLE_HINT}<br>把文件夹放回原书库并重新「+ 添加」，即可恢复关联。</div>` : ''),
+      (moved ? `<div class="hint">${RECYCLE_HINT}<br>在回收站点「还原」即可自动放回原书库并恢复阅读。</div>` : ''),
       `<span class="spacer"></span><button class="btn primary" data-close>知道了</button>`, true);
   }
   return { unfavorited, moved };
@@ -375,12 +426,34 @@ function deleteBar() {
     <button class="btn small danger-solid" id="delSelected" ${n ? '' : 'disabled'}>删除选中</button>
     <button class="btn small" id="exitSelect">退出</button></div>`;
 }
-function enterSelectMode() {
-  state.selectMode = true; state.selected.clear();
-  if (['detail', 'settings'].includes(state.view)) go('library'); else render();
+function enterSelectMode(kind = 'delete') {
+  state.selectMode = true; state.selectKind = kind; state.selected.clear();
+  if (['detail', 'settings', 'recycle'].includes(state.view)) go(kind === 'move' ? 'favorites' : 'library');
+  else render();
 }
 function exitSelectMode() {
   state.selectMode = false; state.selected.clear(); render();
+}
+function moveBar() {
+  const n = state.selected.size;
+  const cols = state.boot?.collections || [];
+  return `<div class="delete-bar move-bar"><b>移动模式</b><span class="db-hint">框选或点圆圈选择收藏作品，再选择目标收藏夹</span>
+    <span class="spacer"></span><span class="sel-count">已选 <b id="selCount">${n}</b> 部</span>
+    <button class="btn small" id="selAll">全选</button>
+    <select class="bar-select" id="moveTargetSel">${cols.map(c => `<option value="${esc(c.id)}" ${c.id === state.moveTarget ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+    <button class="btn small primary" id="moveSelected" ${n ? '' : 'disabled'}>移动选中</button>
+    <button class="btn small" id="exitSelect">退出</button></div>`;
+}
+async function moveSelected() {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  try {
+    const r = await api('/api/comics/move', { method: 'POST', body: { ids, collectionId: state.moveTarget } });
+    state.selectMode = false; state.selected.clear();
+    await bootstrap(); await render();
+    const name = state.boot.collections.find(c => c.id === state.moveTarget)?.name || '';
+    toast(`已移动 ${r.moved} 部到「${name}」` + (r.failed?.length ? `，${r.failed.length} 部失败` : ''));
+  } catch (e) { toast(e.message); }
 }
 function toggleSelect(id) {
   state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
@@ -393,9 +466,12 @@ function updateSelectionUI() {
     el.querySelector('.select-dot')?.classList.toggle('on', on);
   });
   const n = state.selected.size;
-  const c = $('#selCount'), b = $('#delSelected');
+  const c = $('#selCount'), b = $('#delSelected') || $('#moveSelected');
   if (c) c.textContent = n;
-  if (b) { b.disabled = !n; b.textContent = n ? `删除选中 (${n})` : '删除选中'; }
+  if (b) {
+    const label = b.id === 'moveSelected' ? '移动选中' : '删除选中';
+    b.disabled = !n; b.textContent = n ? `${label} (${n})` : label;
+  }
 }
 async function deleteSelected() {
   const ids = [...state.selected];
@@ -408,6 +484,133 @@ async function deleteSelected() {
     await render();
   } catch (e) { toast(e.message); }
 }
+/* ---------------- 回收站视图：还原 / 彻底删除 / 清空 ---------------- */
+function askConfirm(title, body, okLabel) {
+  return new Promise(resolve => {
+    modal(title, body, `<span class="spacer"></span><button class="btn" id="cfCancel">取消</button><button class="btn danger-solid" id="cfOk">${esc(okLabel)}</button>`, true);
+    const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
+    pendingConfirm = () => done(false);
+    $('#cfCancel').onclick = () => done(false);
+    $('#cfOk').onclick = () => done(true);
+    document.querySelector('.modal-close').onclick = () => done(false);
+  });
+}
+async function restoreRecycle(ids) {
+  if (!ids.length) return toast('没有可还原的作品');
+  try {
+    const r = await api('/api/recycle/restore', { method: 'POST', body: { ids } });
+    await bootstrap(); await render();
+    toast(`已还原 ${r.moved} 部作品` + (r.failed?.length ? `，${r.failed.length} 部失败：${r.failed.map(f => f.error).join('；')}` : ''));
+  } catch (e) { toast(e.message); }
+}
+async function purgeRecycle(ids) {
+  const all = !ids;
+  const n = all ? (state.recycle?.count || 0) : ids.length;
+  if (!n) return toast('回收站是空的');
+  const title = all ? '清空回收站' : '彻底删除作品';
+  const ok = await askConfirm(title,
+    `<div style="font-size:13px;color:#666;line-height:1.9">将<b style="color:#d9534f">永久删除</b> ${n} 个条目在 <b>delete/</b> 里的漫画文件夹，并移除对应的书名、评分、书评与阅读记录。<br>此操作不可撤销，删除后释放磁盘空间。</div>`,
+    all ? '清空回收站' : '彻底删除');
+  if (!ok) return;
+  try {
+    const r = await api('/api/recycle/purge', { method: 'POST', body: all ? {} : { ids } });
+    await bootstrap(); await render();
+    toast(`已彻底删除 ${r.removed} 个条目` + (r.failed?.length ? `，${r.failed.length} 个失败` : ''));
+  } catch (e) { toast(e.message); }
+}
+/* ---------------- 收藏到指定收藏夹 ---------------- */
+async function toggleFavorite(id, e) {
+  const c = knownComic(id);
+  const cols = state.boot?.collections || [];
+  if (c?.favorite || cols.length <= 1) {
+    try {
+      await api(`/api/comics/${id}/favorite`, { method: 'POST', body: c?.favorite ? { value: false } : { value: true } });
+      await bootstrap();
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  openFavMenu(id, e);
+}
+function openFavMenu(id, e) {
+  closeMenus();
+  const cols = state.boot.collections;
+  const m = document.createElement('div');
+  m.className = 'fav-menu';
+  m.style.left = Math.max(8, Math.min(e.clientX || 100, innerWidth - 190)) + 'px';
+  m.style.top = Math.max(8, Math.min((e.clientY || 100) + 6, innerHeight - cols.length * 34 - 50)) + 'px';
+  m.innerHTML = '<div class="fav-menu-head">收藏到</div>' +
+    cols.map(c => `<button data-favtarget="${esc(c.id)}">${ic.fav}<span>${esc(c.name)}</span></button>`).join('');
+  document.body.appendChild(m);
+  m.querySelectorAll('[data-favtarget]').forEach(b => b.onclick = async () => {
+    const cid = b.dataset.favtarget, name = b.querySelector('span').textContent;
+    closeMenus();
+    try {
+      await api(`/api/comics/${id}/favorite`, { method: 'POST', body: { value: true, collectionId: cid } });
+      await bootstrap(); toast('已收藏到「' + name + '」');
+    } catch (err) { toast(err.message); }
+  });
+}
+
+/* ---------------- 长按卡片拖到侧栏收藏夹 ---------------- */
+let cardDrag = null;
+function startCardDrag(d) {
+  d.active = true;
+  suppressClick = true;
+  const c = knownComic(d.id);
+  const ghost = document.createElement('div');
+  ghost.className = 'drag-ghost';
+  ghost.innerHTML = `${ic.fav}<span>${esc(c?.title || '')}</span>`;
+  document.body.appendChild(ghost);
+  d.ghost = ghost;
+  $('.sidebar').classList.remove('collapsed');
+  state.expanded.favorites = true;
+  renderNav();
+  Object.assign(ghost.style, { left: (d.x + 14) + 'px', top: (d.y + 14) + 'px' });
+}
+async function applyCardDrag(id, collectionId) {
+  const c = knownComic(id);
+  if (c?.favorite && (c.collectionId || 'default') === collectionId) return toast('作品已在该收藏夹');
+  try {
+    if (c?.favorite) await api('/api/comics/move', { method: 'POST', body: { ids: [id], collectionId } });
+    else await api(`/api/comics/${id}/favorite`, { method: 'POST', body: { value: true, collectionId } });
+    await bootstrap();
+    const name = state.boot.collections.find(x => x.id === collectionId)?.name || '';
+    toast(`已${c?.favorite ? '移动' : '收藏'}到「${name}」`);
+  } catch (e) { toast(e.message); }
+}
+document.addEventListener('mousedown', e => {
+  if (e.button !== 0 || state.selectMode || e.target.closest('button,input,select,#overlay,#reader,.recycle-row,.delete-bar')) return;
+  const card = e.target.closest('.card[data-read]');
+  if (!card) return;
+  const d = { id: card.dataset.read, x: e.clientX, y: e.clientY, active: false, target: '' };
+  d.timer = setTimeout(() => startCardDrag(d), 400);
+  cardDrag = d;
+});
+document.addEventListener('mousemove', e => {
+  const d = cardDrag;
+  if (!d) return;
+  if (!d.active) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 6) { clearTimeout(d.timer); cardDrag = null; }
+    return;
+  }
+  Object.assign(d.ghost.style, { left: (e.clientX + 14) + 'px', top: (e.clientY + 14) + 'px' });
+  document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
+  const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-collection]');
+  if (el) { el.classList.add('drop-target'); d.target = el.dataset.collection; }
+  else d.target = '';
+});
+document.addEventListener('mouseup', () => {
+  const d = cardDrag;
+  if (!d) return;
+  clearTimeout(d.timer); cardDrag = null;
+  if (!d.active) return;
+  d.ghost?.remove();
+  document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
+  const target = d.target;
+  setTimeout(() => { suppressClick = false; }, 90);
+  if (target) applyCardDrag(d.id, target);
+});
+
 /* 左键按住框选 */
 let boxSel = null, suppressClick = false;
 document.addEventListener('mousedown', e => {
@@ -460,7 +663,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.14 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.16 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -512,25 +715,49 @@ function closeReader() {
 document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
-  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic]');
+  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
-  if (btn.dataset.view) return go(btn.dataset.view === 'settings' ? 'settings' : btn.dataset.view);
+  if (btn.dataset.view) return go(btn.dataset.view);
+  if (d.expand) { state.expanded[d.expand] = !state.expanded[d.expand]; return renderNav(); }
+  if ('addcollection' in d) return promptModal('新建收藏夹', '收藏夹名称', '', async v => {
+    try {
+      const r = await api('/api/collections', { method: 'POST', body: { name: v } });
+      state.boot.collections = r.collections; state.expanded.favorites = true;
+      renderNav(); await render(); toast('已创建收藏夹「' + v + '」');
+    } catch (e) { toast(e.message); }
+  });
+  if (d.delcollection) {
+    const c = state.boot.collections.find(x => x.id === d.delcollection);
+    return askConfirm('删除收藏夹', `<div style="font-size:13px;color:#666;line-height:1.9">删除收藏夹「${esc(c?.name || '')}」后，其中的 ${c?.count || 0} 部作品会移回默认收藏夹，作品与评分书评都会保留。</div>`, '删除收藏夹').then(async yes => {
+      if (!yes) return;
+      try { const r = await api('/api/collections?id=' + encodeURIComponent(d.delcollection), { method: 'DELETE' }); state.boot.collections = r.collections; await bootstrap(); if (state.view === 'collection' && state.collectionId === d.delcollection) return go('favorites'); await render(); toast('收藏夹已删除'); }
+      catch (e) { toast(e.message); }
+    });
+  }
+  if (d.folder) { state.expanded.library = true; return go('folder', { folderPath: d.folder }); }
+  if (d.collection) { state.expanded.favorites = true; return go('collection', { collectionId: d.collection }); }
   if (d.back) return go('library');
   if (d.read) return openReader(d.read).catch(x => toast(x.message));
   if (d.detail) return go('detail', { comicId: d.detail });
   if (d.delcomic) return deleteComic(d.delcomic);
+  if (d.restore) return restoreRecycle([d.restore]);
+  if (d.purge) return purgeRecycle([d.purge]);
+  if (btn.id === 'restoreAll') return restoreRecycle(state.recycle.items.filter(x => !x.orphan).map(x => x.id));
+  if (btn.id === 'emptyRecycle') return purgeRecycle(null);
   if (d.sel) return toggleSelect(d.sel);
-  if (btn.id === 'manageBtn') return state.selectMode ? exitSelectMode() : enterSelectMode();
+  if (btn.id === 'manageBtn') return state.selectMode && state.selectKind === 'delete' ? exitSelectMode() : enterSelectMode('delete');
+  if (btn.id === 'moveBtn') return state.selectMode && state.selectKind === 'move' ? exitSelectMode() : enterSelectMode('move');
   if (btn.id === 'exitSelect') return exitSelectMode();
   if (btn.id === 'selAll') {
     document.querySelectorAll('.card.selectable').forEach(el => state.selected.add(el.dataset.sel));
     return updateSelectionUI();
   }
   if (btn.id === 'delSelected') return deleteSelected();
+  if (btn.id === 'moveSelected') return moveSelected();
   if (d.chapter !== undefined) return openReader(state.detail.id, Number(d.chapter)).catch(x => toast(x.message));
-  if (d.fav) { await api(`/api/comics/${d.fav}/favorite`, { method: 'POST', body: {} }); return bootstrap(); }
+  if (d.fav) return toggleFavorite(d.fav, e);
   if (d.like) { await api(`/api/comics/${d.like}/like`, { method: 'POST', body: {} }); return render(); }
   if (d.star) { await api(`/api/comics/${state.detail.id}/rate`, { method: 'POST', body: { score: Number(d.star) } }); return render(); }
   if (d.delreview) { await api(`/api/comics/${state.detail.id}/review/${d.delreview}`, { method: 'DELETE' }); return render(); }
@@ -596,6 +823,7 @@ function importMeta() {
   };
 }
 document.addEventListener('change', async e => {
+  if (e.target.id === 'moveTargetSel') { state.moveTarget = e.target.value; return; }
   if (e.target.id !== 'setPerRow') return;
   try {
     await api('/api/settings', { method: 'POST', body: { perRow: Number(e.target.value) } });
