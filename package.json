@@ -1,6 +1,6 @@
 {
   "name": "chastestorage",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "private": true,
   "description": "ChasteStorage - a lightweight local comic reader and library manager",
   "main": "desktop/main.js",
