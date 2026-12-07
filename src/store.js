@@ -13,7 +13,7 @@ const DEFAULT = () => ({
   folders: [],       // 已添加的书库根目录
   shelfTags: [],     // 左栏用户自建的筛选标签
   user: { name: '本地用户', avatar: '' },
-  settings: { metadataProvider: 'local', onlineMetadata: false },
+  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8 },
   createdAt: nowISO()
 });
 
