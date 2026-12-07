@@ -67,26 +67,27 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .section h2::before{content:"";width:3px;height:14px;background:var(--accent);border-radius:2px}
 .section .more{font-weight:400;font-size:12px;color:#aaa;margin-left:auto}
 .grid{display:grid;grid-template-columns:repeat(var(--cols,8),minmax(0,1fr));gap:20px;align-content:start}
-.card{width:100%;background:#fff;border:1px solid #e8e8e8;border-radius:2px;box-shadow:var(--shadow);overflow:hidden;transition:box-shadow .15s,transform .15s;cursor:pointer}
+.card{width:100%;background:#fff;border:1px solid #e8e8e8;border-radius:2px;box-shadow:var(--shadow);overflow:hidden;transition:box-shadow .15s,transform .15s;cursor:pointer;container-type:inline-size}
 .card:hover{box-shadow:0 3px 12px rgba(0,0,0,.16);transform:translateY(-2px)}
 .card-cover{position:relative;aspect-ratio:136/190;background:#f6f6f6;overflow:hidden}
 .card-cover img{width:100%;height:100%;object-fit:cover;display:block}
 .card-cover .ph{height:100%;display:flex;align-items:center;justify-content:center;color:#ccc;font-size:12px}
-.card-detail{position:absolute;right:6px;bottom:6px;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:11px;color:#666;padding:3px 6px;opacity:0;transition:opacity .15s}
+/* 控件尺寸以卡片宽度为基准等比缩放（1cqw = 卡片宽度的 1%，基准卡片 136px） */
+.card-detail{position:absolute;right:4.4cqw;bottom:4.4cqw;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:8.1cqw;color:#666;padding:2.2cqw 4.4cqw;opacity:0;transition:opacity .15s}
 .card:hover .card-detail{opacity:1}
 .card-detail:hover{color:var(--accent);border-color:var(--accent)}
-.card-fav{position:absolute;right:31px;top:6px;width:20px;height:20px;line-height:17px;text-align:center;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:15px;color:#999;opacity:0;transition:opacity .15s}
+.card-fav{position:absolute;right:22.8cqw;top:4.4cqw;width:14.7cqw;height:14.7cqw;line-height:12.5cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
 .card:hover .card-fav,.card-fav.on{opacity:1}
 .card-fav.on{color:#e05561;border-color:#f3c9cd}
 .card-fav:hover{color:#e05561;border-color:#e05561}
-.card-del{position:absolute;right:6px;top:6px;width:20px;height:20px;line-height:18px;text-align:center;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:15px;color:#999;opacity:0;transition:opacity .15s}
+.card-del{position:absolute;right:4.4cqw;top:4.4cqw;width:14.7cqw;height:14.7cqw;line-height:13.2cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
 .card:hover .card-del{opacity:1}
 .card-del:hover{color:#d9534f;border-color:#d9534f}
 .card.selectable{cursor:default}
 .card.selectable:hover{box-shadow:0 3px 12px rgba(0,0,0,.16);transform:none}
 .card.selectable.selected{outline:2px solid var(--accent);outline-offset:-2px}
-.select-dot{position:absolute;right:7px;top:7px;width:18px;height:18px;box-sizing:border-box;border:2px solid #fff;border-radius:50%;background:#000;box-shadow:0 0 0 1px rgba(0,0,0,.3),0 1px 3px rgba(0,0,0,.45);z-index:2}
-.select-dot.on::after{content:'';position:absolute;left:2px;top:2px;width:10px;height:10px;border-radius:50%;background:#fff}
+.select-dot{position:absolute;right:5.1cqw;top:5.1cqw;width:13.2cqw;height:13.2cqw;box-sizing:border-box;border:1.5cqw solid #fff;border-radius:50%;background:#000;box-shadow:0 0 0 1px rgba(0,0,0,.3),0 1px 3px rgba(0,0,0,.45);z-index:2}
+.select-dot.on::after{content:'';position:absolute;left:1.45cqw;top:1.45cqw;width:7.35cqw;height:7.35cqw;border-radius:50%;background:#fff}
 .card-title{font-size:13px;line-height:1.4;padding:6px 6px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card-sub{font-size:12px;color:#aaa;padding:0 6px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:20px}
 .card-sub .fav{color:var(--accent)}
