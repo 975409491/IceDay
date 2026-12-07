@@ -30,7 +30,7 @@ const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added',
   boot: null, home: null, comics: [], total: 0, detail: null, profile: null,
   showAllTags: false, sidebar: false,
-  selectMode: false, selected: new Set()
+  selectMode: false, selected: new Set(), randomRefresh: false
 };
 
 /* ---------------- bootstrap / navigation ---------------- */
@@ -77,12 +77,18 @@ function renderTags() {
     : '<span class="tag-empty">暂无标签</span>';
 }
 
+/** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
+async function loadHome() {
+  const h = await api('/api/home');
+  if (!state.randomRefresh && state.home?.random) h.random = state.home.random;
+  state.home = h; state.randomRefresh = false;
+}
 async function render() {
   const v = state.view;
   const content = $('#content');
   if (v !== 'reader') closeReader();
   try {
-    if (v === 'home') { state.home = await api('/api/home'); content.innerHTML = viewHome(); }
+    if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
     else if (v === 'detail') { state.detail = await api('/api/comics/' + encodeURIComponent(state.comicId)); content.innerHTML = viewDetail(); }
     else if (v === 'profile' || v === 'settings') { state.profile = await api('/api/profile'); content.innerHTML = v === 'profile' ? viewProfile() : viewSettings(); }
     else {
@@ -103,16 +109,17 @@ async function render() {
 }
 
 function card(c) {
-  const sub = [c.tags?.[0] || '', c.favorite ? '<span class="fav">★</span>' : ''].filter(Boolean).join(' · ');
+  const sub = c.tags?.[0] || '';
   const sel = state.selectMode;
   const attrs = sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`;
   return `<div class="card ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" ${attrs}>
     <div class="card-cover">${c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>'}
       ${sel ? `<span class="select-dot ${state.selected.has(c.id) ? 'on' : ''}"></span>`
-        : `<button class="card-del" data-delcomic="${c.id}" title="删除作品">×</button>
+        : `<button class="card-fav ${c.favorite ? 'on' : ''}" data-fav="${c.id}" title="${c.favorite ? '取消收藏' : '收藏'}">${c.favorite ? '♥' : '♡'}</button>
+      <button class="card-del" data-delcomic="${c.id}" title="删除作品">×</button>
       <button class="card-detail" data-detail="${c.id}">详情</button>`}</div>
     <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
-    <div class="card-sub">${sub || '&nbsp;'}</div>
+    <div class="card-sub">${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
 }
 function section(title, list, extra = '') {
@@ -454,7 +461,7 @@ document.addEventListener('click', async e => {
   if (d.detail) return go('detail', { comicId: d.detail });
   if (d.delcomic) return deleteComic(d.delcomic);
   if (d.sel) return toggleSelect(d.sel);
-  if (btn.id === 'manageBtn') return enterSelectMode();
+  if (btn.id === 'manageBtn') return state.selectMode ? exitSelectMode() : enterSelectMode();
   if (btn.id === 'exitSelect') return exitSelectMode();
   if (btn.id === 'selAll') {
     document.querySelectorAll('.card.selectable').forEach(el => state.selected.add(el.dataset.sel));
@@ -462,7 +469,7 @@ document.addEventListener('click', async e => {
   }
   if (btn.id === 'delSelected') return deleteSelected();
   if (d.chapter !== undefined) return openReader(state.detail.id, Number(d.chapter)).catch(x => toast(x.message));
-  if (d.fav) { await api(`/api/comics/${d.fav}/favorite`, { method: 'POST', body: {} }); await bootstrap(); return render(); }
+  if (d.fav) { await api(`/api/comics/${d.fav}/favorite`, { method: 'POST', body: {} }); return bootstrap(); }
   if (d.like) { await api(`/api/comics/${d.like}/like`, { method: 'POST', body: {} }); return render(); }
   if (d.star) { await api(`/api/comics/${state.detail.id}/rate`, { method: 'POST', body: { score: Number(d.star) } }); return render(); }
   if (d.delreview) { await api(`/api/comics/${state.detail.id}/review/${d.delreview}`, { method: 'DELETE' }); return render(); }
@@ -496,7 +503,7 @@ document.addEventListener('click', async e => {
   if (btn.id === 'delComic') return deleteComic(state.detail.id, state.detail.title);
   if (btn.id === 'addBtn') return openAddMenu();
   if (btn.id === 'avatarBtn') return go('profile');
-  if (btn.id === 'refreshBtn') { await bootstrap(); return render(); }
+  if (btn.id === 'refreshBtn') { state.randomRefresh = true; return bootstrap(); }
   if (btn.id === 'sortBtn') return openSortMenu();
   if (btn.id === 'reroll') { state.home.random = (await api('/api/comics?sort=random')).items.slice(0, 6); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
