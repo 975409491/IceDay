@@ -1,4 +1,4 @@
-/* ChasteStorage v0.26 — 原生前端 */
+/* ChasteStorage v0.27 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -31,7 +31,7 @@ const ic = {
 
 const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added', folderPath: '', collectionId: '',
-  boot: null, home: null, comics: [], total: 0, detail: null, profile: null, recycle: null, bookmarks: null,
+  boot: null, home: null, comics: [], total: 0, page: 1, pages: 1, detail: null, profile: null, recycle: null, bookmarks: null,
   recommend: null, recommendFor: '', showAllRecommend: false,
   backStack: [], restoreScroll: 0,
   showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
@@ -44,12 +44,15 @@ async function bootstrap() {
   state.boot = await api('/api/bootstrap');
   const name = state.boot.user.name || '本地用户';
   $('#avatar').textContent = name.slice(0, 1).toUpperCase();
-  applyPerRow(); applyHash(); renderNav(); renderTags();
+  applyPerRow(); applyHash(true); renderNav(); renderTags();
   await render();
 }
-function applyHash() {
+function applyHash(keepPage = false) {
   const [v, arg] = location.hash.replace(/^#/, '').split('/');
   if (!['home', 'library', 'favorites', 'bookmarks', 'profile', 'settings', 'tag', 'detail', 'recycle', 'folder', 'collection'].includes(v)) return;
+  // 从详情回到列表时保留原页码；hash 变化时回到第 1 页；仅刷新数据(keepPage)不动页码
+  const fromDetail = state.view === 'detail' && v !== 'detail';
+  if (!fromDetail && v !== 'detail' && !keepPage) state.page = 1;
   if (v === 'detail') {
     const id = arg || '';
     if (state.view !== 'detail' || state.comicId !== id) pushBack();
@@ -68,7 +71,7 @@ function applyHash() {
 function captureBack() {
   return {
     view: state.view, comicId: state.comicId, tag: state.tag, q: state.q, sort: state.sort,
-    folderPath: state.folderPath, collectionId: state.collectionId, scrollTop: $('#content').scrollTop
+    folderPath: state.folderPath, collectionId: state.collectionId, page: state.page, scrollTop: $('#content').scrollTop
   };
 }
 function pushBack() {
@@ -83,7 +86,7 @@ function goBack() {
   state.restoreScroll = b.scrollTop || 0;
   return go(b.view, {
     comicId: b.view === 'detail' ? b.comicId : '', tag: b.tag, q: b.q, sort: b.sort,
-    folderPath: b.folderPath, collectionId: b.collectionId
+    folderPath: b.folderPath, collectionId: b.collectionId, page: b.page || 1
   }, true);
 }
 function updateHash() {
@@ -100,6 +103,8 @@ function go(view, extra = {}, noHistory = false) {
       if (state.view !== 'detail' || state.comicId !== id) pushBack();
     } else state.backStack = [];
   }
+  // 详情阶段保留来源列表的页码，返回（含浏览器后退）时能回到原来那一页
+  if (view !== 'detail' && !('page' in extra)) state.page = 1;
   Object.assign(state, { view, comicId: '', tag: '', folderPath: '', collectionId: '', ...extra });
   $('#overlay').hidden = true;
   updateHash(); renderNav(); render();
@@ -141,6 +146,39 @@ function applyPerRow() {
   const n = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
   document.documentElement.style.setProperty('--cols', n);
 }
+/* ---------------- 收藏夹分页 ---------------- */
+/** 只有「收藏夹」与其中的具体收藏夹分页。 */
+function pagedView() { return state.view === 'favorites' || state.view === 'collection'; }
+function pageCols() { return Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8)); }
+/** 行数取使「列数 × 行数」不超过且最接近 100 的值，保证每页都是整行。 */
+function pageRows(cols = pageCols()) { return Math.max(1, Math.floor(100 / cols)); }
+function pageCapacity() { const cols = pageCols(); return cols * pageRows(cols); }
+function pagerNumbers(p, n) {
+  if (n <= 9) return Array.from({ length: n }, (_, i) => i + 1);
+  const arr = [...new Set([1, 2, n - 1, n, p - 1, p, p + 1])].filter(x => x >= 1 && x <= n).sort((a, b) => a - b);
+  const out = []; let last = 0;
+  for (const x of arr) { if (x - last > 1) out.push('…'); out.push(x); last = x; }
+  return out;
+}
+function pager() {
+  if (!pagedView() || state.pages <= 1) return '';
+  const p = state.page, n = state.pages, cols = pageCols(), cap = pageCapacity();
+  const btn = (v, label, cls = '', disabled = false) =>
+    `<button class="page-btn ${cls}" data-gotopage="${v}" ${disabled ? 'disabled' : ''}>${label}</button>`;
+  return `<div class="pager">${btn(p - 1, '‹ 上一页', 'arrow', p <= 1)}` +
+    pagerNumbers(p, n).map(x => x === '…' ? '<span class="page-ellipsis">…</span>' : btn(x, x, x === p ? 'active' : '')).join('') +
+    `${btn(p + 1, '下一页 ›', 'arrow', p >= n)}` +
+    `<span class="pager-info">第 ${p} / ${n} 页 · 每页最多 ${cap} 本（${cols} 列 × ${pageRows(cols)} 行）</span></div>`;
+}
+function gotoPage(n) {
+  const p = Math.max(1, Math.min(Number(n) || 1, state.pages || 1));
+  if (p === state.page) return;
+  state.page = p; state.restoreScroll = 0;
+  // 批量操作按页进行，翻页时清空选择，避免选中不可见卡片
+  if (state.selectMode) state.selected.clear();
+  closeMenus(); $('#content').scrollTop = 0;
+  return render();
+}
 /** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
 async function loadHome() {
   // 随机池只在「刷新 / 换一批」时重新抽取；其余时候按缓存的 id 顺序取回，自动剔除失联作品
@@ -151,27 +189,31 @@ async function loadHome() {
   h.random = h.random.slice(0, per);
   state.home = h; state.randomRefresh = false;
 }
+let renderToken = 0;
 async function render() {
+  const token = ++renderToken;
+  const fresh = () => token === renderToken; // 快速切换时丢弃过期的异步结果
   const v = state.view;
   const content = $('#content');
   if (v !== 'settings' && hotkeyCapture) hotkeyCapture = false; // 离开设置页取消录入
   if (v !== 'reader') closeReader();
   if (['recycle', 'bookmarks', 'detail'].includes(v) && state.selectMode) { state.selectMode = false; state.selected.clear(); }
   try {
-    if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
-    else if (v === 'recycle') { state.recycle = await api('/api/recycle'); content.innerHTML = viewRecycle(); }
-    else if (v === 'bookmarks') { state.bookmarks = await api('/api/bookmarks'); content.innerHTML = viewBookmarks(); }
+    if (v === 'home') { await loadHome(); if (!fresh()) return; content.innerHTML = viewHome(); }
+    else if (v === 'recycle') { state.recycle = await api('/api/recycle'); if (!fresh()) return; content.innerHTML = viewRecycle(); }
+    else if (v === 'bookmarks') { state.bookmarks = await api('/api/bookmarks'); if (!fresh()) return; content.innerHTML = viewBookmarks(); }
     else if (v === 'detail') {
       if (state.recommendFor !== state.comicId) { state.showAllRecommend = false; state.recommendFor = state.comicId; }
       const url = '/api/comics/' + encodeURIComponent(state.comicId);
       const [detail, rec] = await Promise.all([
         api(url), api(url + '/recommendations').catch(() => ({ items: [], total: 0 }))
       ]);
+      if (!fresh()) return;
       state.detail = detail; state.recommend = rec;
       content.innerHTML = viewDetail();
     }
     else if (v === 'profile' || v === 'settings') {
-      state.profile = await api('/api/profile');
+      state.profile = await api('/api/profile'); if (!fresh()) return;
       content.innerHTML = v === 'profile' ? viewProfile() : viewSettings();
       if (v === 'settings') paintColorPicker();
     }
@@ -182,11 +224,14 @@ async function render() {
       if (v === 'collection') params.set('collection', state.collectionId);
       if (v === 'folder') params.set('folder', state.folderPath);
       if (v === 'tag') { params.set('tag', state.tag); params.set('tagMode', 'comic'); }
+      if (pagedView()) { params.set('page', state.page); params.set('limit', pageCapacity()); }
       const r = await api('/api/comics?' + params);
+      if (!fresh()) return;
       state.comics = r.items; state.total = r.total;
+      state.pages = r.pages || 1; state.page = r.page || (pagedView() ? state.page : 1);
       content.innerHTML = viewGrid();
     }
-  } catch (e) { content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
+  } catch (e) { if (!fresh()) return; content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
   const sc = state.restoreScroll || 0; state.restoreScroll = 0;
   content.scrollTop = sc;
   // 图片会陆续加载，晚一帧再校正一次，确保回到原来的滚动位置
@@ -245,7 +290,7 @@ function viewGrid() {
     : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
   const tip = (state.view === 'favorites' || state.view === 'collection') && (state.boot?.collections || []).length > 1
     ? '<div class="hint" style="margin:0 0 10px">长按卡片约 0.1 秒后拖到左侧收藏夹即可移动；也可用右上角「移动」批量操作。</div>' : '';
-  return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${tip}${body}`;
+  return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${tip}${body}${pager()}`;
 }
 function viewRecycle() {
   const r = state.recycle;
@@ -988,7 +1033,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.26 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.27 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -1443,7 +1488,7 @@ document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
   if (t.closest('.reader-menu') && !t.closest('button')) return;
-  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel]');
+  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
@@ -1534,7 +1579,8 @@ document.addEventListener('click', async e => {
     await api('/api/shelf-tags?tag=' + encodeURIComponent(d.del), { method: 'DELETE' });
     state.boot.shelfTags = (await api('/api/bootstrap')).shelfTags; return render();
   }
-  if (d.sort) { state.sort = d.sort; closeMenus(); return render(); }
+  if (d.gotopage) return gotoPage(d.gotopage);
+  if (d.sort) { state.sort = d.sort; if (pagedView()) state.page = 1; closeMenus(); return render(); }
   if (d.rmfolder) {
     if (!confirm('移除该书库及其中的漫画记录？本地文件不会被删除。')) return;
     const r = await api('/api/library/remove', { method: 'POST', body: { path: d.rmfolder } });
