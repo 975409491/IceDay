@@ -403,6 +403,11 @@ async function handle(req, res, u) {
 
   if (p === '/api/settings' && method === 'POST') {
     if ('defaultHabitId' in body && !HABIT_IDS.has(String(body.defaultHabitId))) return sendJson(res, 400, { error: '未知的阅读习惯' });
+    if ('autoReadInterval' in body) {
+      const n = Number(body.autoReadInterval);
+      if (!Number.isFinite(n) || n < 1 || n > 60) return sendJson(res, 400, { error: '翻页间隔需为 1–60 秒' });
+      body.autoReadInterval = Math.round(n);
+    }
     Object.assign(store.settings, body);
     store.save();
     return sendJson(res, 200, { settings: store.settings });
