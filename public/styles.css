@@ -75,6 +75,14 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .card-detail{position:absolute;right:6px;bottom:6px;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:11px;color:#666;padding:3px 6px;opacity:0;transition:opacity .15s}
 .card:hover .card-detail{opacity:1}
 .card-detail:hover{color:var(--accent);border-color:var(--accent)}
+.card-del{position:absolute;right:6px;top:6px;width:20px;height:20px;line-height:18px;text-align:center;background:rgba(255,255,255,.94);border:1px solid #ddd;border-radius:3px;font-size:15px;color:#999;opacity:0;transition:opacity .15s}
+.card:hover .card-del{opacity:1}
+.card-del:hover{color:#d9534f;border-color:#d9534f}
+.card.selectable{cursor:default}
+.card.selectable:hover{box-shadow:0 3px 12px rgba(0,0,0,.16);transform:none}
+.card.selectable.selected{outline:2px solid var(--accent);outline-offset:-2px}
+.select-dot{position:absolute;right:7px;top:7px;width:18px;height:18px;box-sizing:border-box;border:2px solid #fff;border-radius:50%;background:#000;box-shadow:0 0 0 1px rgba(0,0,0,.3),0 1px 3px rgba(0,0,0,.45);z-index:2}
+.select-dot.on::after{content:'';position:absolute;left:2px;top:2px;width:10px;height:10px;border-radius:50%;background:#fff}
 .card-title{font-size:12px;line-height:1.4;padding:6px 6px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card-sub{font-size:11px;color:#aaa;padding:0 6px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:20px}
 .card-sub .fav{color:var(--accent)}
@@ -106,6 +114,19 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .btn.primary:hover{background:#f06d05}
 .btn.ghost-active{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
 .btn.small{padding:5px 10px;font-size:12px}
+.btn.danger{color:#d9534f}
+.btn.danger:hover{border-color:#d9534f;color:#d9534f;background:#fff5f5}
+.btn.danger-solid{background:#d9534f;border-color:#d9534f;color:#fff}
+.btn.danger-solid:hover{background:#c9302c}
+.btn.danger-solid:disabled{background:#e8e8e8;border-color:#e8e8e8;color:#aaa;cursor:not-allowed}
+.tool.active-mode{color:var(--accent)}
+.delete-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fff8f5;border:1px solid #f2d5c8;border-radius:3px;padding:9px 12px;margin-bottom:18px;font-size:12px;color:#666}
+.delete-bar b{color:#d9534f;font-weight:600}
+.delete-bar .db-hint{color:#999}
+.delete-bar .spacer{flex:1}
+.delete-bar .sel-count b{font-size:13px}
+.select-mode .content,.select-mode{user-select:none}
+#dragBox{position:fixed;border:1px solid var(--accent);background:rgba(255,122,0,.12);pointer-events:none;z-index:9999}
 .description{font-size:13px;color:#666;line-height:1.9;white-space:pre-wrap;word-break:break-word;margin:6px 0 16px}
 .meta-line{font-size:12px;color:#aaa;line-height:2;margin-bottom:4px}
 .detail-sep{height:1px;background:var(--line2);margin:22px 0}
