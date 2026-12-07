@@ -7,7 +7,7 @@ const { start } = require('../server.js');
 let win = null;
 let server = null;
 
-app.setName('MangaShelf');
+app.setName('ChasteStorage');
 Menu.setApplicationMenu(null); // 原生客户端不需要浏览器式菜单
 
 const gotLock = app.requestSingleInstanceLock();
@@ -23,7 +23,7 @@ async function createWindow() {
   server = srv;
   win = new BrowserWindow({
     width: 1180, height: 800, minWidth: 760, minHeight: 520,
-    title: 'MangaShelf', backgroundColor: '#ffffff', show: false,
+    title: 'ChasteStorage', backgroundColor: '#ffffff', show: false,
     icon: path.join(__dirname, '..', 'public', 'icon.png'),
     webPreferences: { nodeIntegration: false, contextIsolation: true, spellcheck: false }
   });
@@ -42,7 +42,7 @@ async function createWindow() {
 
 app.whenReady().then(createWindow).catch(e => {
   console.error(e);
-  dialog.showErrorBox('MangaShelf 启动失败', String(e.message || e));
+  dialog.showErrorBox('ChasteStorage 启动失败', String(e.message || e));
   app.quit();
 });
 app.on('window-all-closed', () => app.quit());
