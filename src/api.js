@@ -1,0 +1,315 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const store = require('./store');
+const { scanRoot, browseFolders, collectPages } = require('./scanner');
+const { comicFromEntry, applyMetadata, enrich, parseMetadataHtml } = require('./metadata');
+const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, naturalCompare } = require('./util');
+
+const previewRoots = new Set();
+
+function publicComic(c, withPages = false) {
+  const o = Object.assign({}, c);
+  delete o.pages;
+  o.coverUrl = fileUrl(c.cover);
+  if (withPages) o.pageUrls = (collectPages(c.path).pages || []).map(fileUrl);
+  return o;
+}
+
+function fileUrl(abs) {
+  return abs ? '/media?p=' + encodeURIComponent(abs) : '';
+}
+
+function matchQuery(c, q) {
+  if (!q) return true;
+  const hay = [c.title, c.folderName, c.code, c.description, c.uploader,
+    ...(c.tags || []), ...(c.authors || []), ...(c.characters || [])].join(' ').toLowerCase();
+  return q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
+}
+
+function sortComics(list, sort) {
+  const a = [...list];
+  switch (sort) {
+    case 'title': return a.sort((x, y) => x.title.localeCompare(y.title, 'zh'));
+    case 'rating': return a.sort((x, y) => (y.rating || 0) - (x.rating || 0) || y.addedAt.localeCompare(x.addedAt));
+    case 'pages': return a.sort((x, y) => y.pageCount - x.pageCount);
+    case 'views': return a.sort((x, y) => (y.views || 0) - (x.views || 0));
+    case 'random': return a.sort(() => Math.random() - 0.5);
+    case 'oldest': return a.sort((x, y) => x.addedAt.localeCompare(y.addedAt));
+    default: return a.sort((x, y) => y.addedAt.localeCompare(x.addedAt));
+  }
+}
+
+function queryComics(params) {
+  let list = store.comics.slice();
+  const q = params.get('q') || '';
+  const tag = params.get('tag') || '';
+  const author = params.get('author') || '';
+  const fav = params.get('favorite');
+  const tagMode = params.get('tagMode') || 'comic';
+  if (q) list = list.filter(c => matchQuery(c, q));
+  if (tag) {
+    list = list.filter(c => tagMode === 'shelf'
+      ? (c.shelfTags || []).some(t => t.toLowerCase() === tag.toLowerCase())
+      : (c.tags || []).some(t => t.toLowerCase() === tag.toLowerCase()));
+  }
+  if (author) list = list.filter(c => (c.authors || []).some(a => a.toLowerCase() === author.toLowerCase()));
+  if (fav === 'true' || fav === '1') list = list.filter(c => c.favorite);
+  return sortComics(list, params.get('sort') || 'added');
+}
+
+function previewEntry(e, batchConflict) {
+  const conflict = batchConflict || store.comics.find(c => c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase());
+  return {
+    id: e.id, title: e.title, code: e.code, folderName: e.folderName,
+    pageCount: e.pageCount, coverUrl: fileUrl(e.cover), bracketTags: e.bracketTags,
+    conflict: conflict ? { id: conflict.id, title: conflict.title, folderName: conflict.folderName, inBatch: !!batchConflict } : null
+  };
+}
+
+async function handle(req, res, u) {
+  const p = u.pathname;
+  const method = req.method.toUpperCase();
+  const body = method === 'POST' || method === 'PATCH' || method === 'PUT' ? await readBody(req) : {};
+
+  if (p === '/api/bootstrap' && method === 'GET') {
+    return sendJson(res, 200, {
+      folders: store.folders, shelfTags: store.shelfTags, facets: store.facets(),
+      user: store.data.user, settings: store.settings,
+      stats: {
+        comics: store.comics.length,
+        pages: store.comics.reduce((s, c) => s + c.pageCount, 0),
+        favorites: store.comics.filter(c => c.favorite).length,
+        reviews: store.comics.reduce((s, c) => s + (c.reviews || []).length, 0),
+        rated: store.comics.filter(c => c.rating > 0).length
+      }
+    });
+  }
+
+  if (p === '/api/comics' && method === 'GET') {
+    const list = queryComics(u.searchParams);
+    return sendJson(res, 200, { total: list.length, items: list.map(c => publicComic(c)) });
+  }
+
+  if (p === '/api/home' && method === 'GET') {
+    const all = store.comics;
+    return sendJson(res, 200, {
+      topRated: sortComics(all.filter(c => c.rating > 0), 'rating').slice(0, 6).map(c => publicComic(c)),
+      newlyAdded: sortComics(all, 'added').slice(0, 6).map(c => publicComic(c)),
+      favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, 6).map(c => publicComic(c)),
+      random: sortComics(all, 'random').slice(0, 6).map(c => publicComic(c))
+    });
+  }
+
+  if (p === '/api/profile' && method === 'GET') {
+    const reviews = [];
+    for (const c of store.comics) for (const r of c.reviews || []) reviews.push({ ...r, comic: publicComic(c) });
+    reviews.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return sendJson(res, 200, {
+      user: store.data.user,
+      favorites: sortComics(store.comics.filter(c => c.favorite), 'added').map(c => publicComic(c)),
+      reviews,
+      stats: {
+        comics: store.comics.length,
+        favorites: store.comics.filter(c => c.favorite).length,
+        reviews: reviews.length,
+        avgRating: (() => { const r = store.comics.filter(c => c.rating > 0); return r.length ? +(r.reduce((s, c) => s + c.rating, 0) / r.length).toFixed(1) : 0; })()
+      }
+    });
+  }
+
+  const detail = p.match(/^\/api\/comics\/([^/]+)$/);
+  if (detail && method === 'GET') {
+    const c = store.comic(decodeURIComponent(detail[1]));
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    return sendJson(res, 200, publicComic(c, true));
+  }
+
+  const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|progress|refresh|shelfTag)$/);
+  if (action && method === 'POST') {
+    const c = store.comic(decodeURIComponent(action[1]));
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    const what = action[2];
+    if (what === 'rate') {
+      c.rating = Math.max(0, Math.min(5, Number(body.score) || 0));
+    } else if (what === 'review') {
+      const text = String(body.text || '').trim();
+      if (!text) return sendJson(res, 400, { error: '书评不能为空' });
+      c.reviews = c.reviews || [];
+      c.reviews.unshift({ id: idFrom(nowISO() + Math.random()), text, score: Number(body.score) || c.rating || 0, createdAt: nowISO() });
+      if (body.score) c.rating = Math.max(0, Math.min(5, Number(body.score)));
+    } else if (what === 'favorite') {
+      c.favorite = body.value === undefined ? !c.favorite : !!body.value;
+    } else if (what === 'like') {
+      c.liked = body.value === undefined ? !c.liked : !!body.value;
+    } else if (what === 'meta') {
+      for (const k of ['title', 'code', 'description', 'uploader']) if (k in body) c[k] = String(body[k] || '');
+      for (const k of ['tags', 'authors', 'characters']) if (Array.isArray(body[k])) c[k] = uniq(body[k].map(String));
+      c.metaSource = 'manual'; c.metaUpdatedAt = nowISO();
+    } else if (what === 'progress') {
+      c.progress = Math.max(0, Number(body.page) || 0); c.lastRead = nowISO(); c.views = (c.views || 0) + 0;
+    } else if (what === 'refresh') {
+      const { pages, chapters } = collectPages(c.path);
+      if (pages.length) { c.cover = pages[0]; c.pageCount = pages.length; c.chapters = chapters; }
+    } else if (what === 'shelfTag') {
+      c.shelfTags = c.shelfTags || [];
+      const t = String(body.tag || '').trim();
+      if (!t) return sendJson(res, 400, { error: '标签不能为空' });
+      c.shelfTags = body.remove ? c.shelfTags.filter(x => x !== t) : uniq([...c.shelfTags, t]);
+    }
+    store.upsertComic(c);
+    return sendJson(res, 200, publicComic(c, true));
+  }
+
+  const delReview = p.match(/^\/api\/comics\/([^/]+)\/review\/([^/]+)$/);
+  if (delReview && method === 'DELETE') {
+    const c = store.comic(decodeURIComponent(delReview[1]));
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    c.reviews = (c.reviews || []).filter(r => r.id !== delReview[2]);
+    store.upsertComic(c);
+    return sendJson(res, 200, publicComic(c, true));
+  }
+
+  if (p === '/api/fs/browse' && method === 'POST') {
+    return sendJson(res, 200, browseFolders(body.path));
+  }
+
+  if ((p === '/api/fs/pick-folder' || p === '/api/fs/pick-file') && method === 'POST') {
+    const r = await pickDialog(p === '/api/fs/pick-folder' ? 'folder' : 'file');
+    if (r.error) return sendJson(res, 400, { error: r.error });
+    return sendJson(res, 200, r);
+  }
+
+  if (p === '/api/library/preview' && method === 'POST') {
+    const root = normalizePath(body.path);
+    const { entries, errors } = scanRoot(root);
+    if (root) previewRoots.add(root.toLowerCase());
+    const seen = new Map();
+    const items = entries.map(e => {
+      const key = e.title.toLowerCase();
+      const prev = seen.get(key);
+      if (!seen.has(key)) seen.set(key, { id: e.id, title: e.title, folderName: e.folderName });
+      return previewEntry(e, prev ? { ...prev, inBatch: true } : null);
+    });
+    return sendJson(res, 200, {
+      root, errors, entries: items,
+      conflictCount: items.filter(x => x.conflict).length
+    });
+  }
+
+  if (p === '/api/library/add' && method === 'POST') {
+    const root = normalizePath(body.path);
+    const { entries, errors } = scanRoot(root);
+    if (errors.length) return sendJson(res, 400, { error: errors.join('; ') });
+    const skipDuplicates = body.skipDuplicates !== false;
+    const added = [], skipped = [];
+    const addedTitles = new Set();
+    const settings = { ...store.settings, onlineMetadata: !!body.onlineMetadata || store.settings.onlineMetadata };
+    for (const e of entries) {
+      const batchConflict = addedTitles.has(e.title.toLowerCase())
+        ? { id: '', title: e.title, folderName: e.folderName } : null;
+      const existing = batchConflict || store.comics.find(c => c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase());
+      if (existing) {
+        if (skipDuplicates || !body.overwrite) { skipped.push(previewEntry(e, batchConflict)); continue; }
+      }
+      let comic = comicFromEntry(e);
+      if (body.html) applyMetadata(comic, parseMetadataHtml(body.html, comic.code), 'html');
+      await enrich(comic, { settings });
+      comic.folderRoot = root;
+      store.upsertComic(comic);
+      addedTitles.add(e.title.toLowerCase());
+      added.push(previewEntry(e));
+    }
+    store.addFolder(root);
+    return sendJson(res, 200, { added: added.length, skipped: skipped.length, entries: added, conflicts: skipped, root });
+  }
+
+  if (p === '/api/library/remove' && method === 'POST') {
+    const root = normalizePath(body.path);
+    const before = store.comics.length;
+    store.data.comics = store.comics.filter(c => !(c.folderRoot || '').toLowerCase().startsWith(root.toLowerCase()));
+    store.data.folders = store.folders.filter(f => f.path.toLowerCase() !== root.toLowerCase());
+    store.save();
+    return sendJson(res, 200, { removed: before - store.comics.length });
+  }
+
+  if (p === '/api/shelf-tags' && method === 'POST') {
+    const t = String(body.tag || '').trim();
+    if (!t) return sendJson(res, 400, { error: '标签不能为空' });
+    store.addShelfTag(t);
+    return sendJson(res, 200, { shelfTags: store.shelfTags });
+  }
+  if (p === '/api/shelf-tags' && method === 'DELETE') {
+    store.removeShelfTag(String(u.searchParams.get('tag') || ''));
+    return sendJson(res, 200, { shelfTags: store.shelfTags });
+  }
+
+  if (p === '/api/settings' && method === 'POST') {
+    Object.assign(store.settings, body);
+    store.save();
+    return sendJson(res, 200, { settings: store.settings });
+  }
+  if (p === '/api/user' && method === 'POST') {
+    Object.assign(store.data.user, body);
+    store.save();
+    return sendJson(res, 200, { user: store.data.user });
+  }
+
+  if (p === '/api/metadata/import' && method === 'POST') {
+    const c = store.comic(body.id);
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    applyMetadata(c, parseMetadataHtml(body.html, c.code), 'html');
+    store.upsertComic(c);
+    return sendJson(res, 200, publicComic(c, true));
+  }
+
+  return sendJson(res, 404, { error: '未找到接口：' + p });
+}
+
+/** 使用 Electron 的系统原生文件/文件夹选择对话框（仅在桌面客户端中可用）。 */
+async function pickDialog(kind) {
+  let el;
+  try { el = require('electron'); } catch (_) { return { error: '系统文件夹选择器仅在桌面客户端可用' }; }
+  if (!el.dialog) return { error: '系统文件夹选择器仅在桌面客户端可用' };
+  const opts = kind === 'folder'
+    ? { title: '选择本地书库文件夹', buttonLabel: '选择文件夹', properties: ['openDirectory'] }
+    : {
+        title: '打开本地文件', buttonLabel: '打开', properties: ['openFile'],
+        filters: [{ name: '漫画文件', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'cbz', 'cbr', 'cb7', 'epub', 'zip'] }, { name: '所有文件', extensions: ['*'] }]
+      };
+  const win = el.BrowserWindow?.getAllWindows?.()[0];
+  const r = win ? await el.dialog.showOpenDialog(win, opts) : await el.dialog.showOpenDialog(opts);
+  if (r.canceled || !r.filePaths?.length) return { canceled: true, path: '' };
+  return { canceled: false, path: r.filePaths[0], dir: path.dirname(r.filePaths[0]) };
+}
+
+const MIME = {
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
+  '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif', '.jfif': 'image/jpeg'
+};
+
+function isAllowed(abs) {
+  const lower = abs.toLowerCase();
+  const roots = [...store.folders.map(f => f.path), ...store.comics.map(c => c.path), ...previewRoots];
+  return roots.some(r => {
+    const rel = path.relative(r.toLowerCase(), lower);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  });
+}
+
+function serveMedia(res, u) {
+  const abs = normalizePath(u.searchParams.get('p') || '');
+  if (!abs || !isImage(abs) || !isAllowed(abs) || !fs.existsSync(abs)) {
+    res.writeHead(404); return res.end('Not found');
+  }
+  const stat = fs.statSync(abs);
+  res.writeHead(200, {
+    'Content-Type': MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream',
+    'Content-Length': stat.size,
+    'Cache-Control': 'public, max-age=3600'
+  });
+  fs.createReadStream(abs).pipe(res);
+}
+
+module.exports = { handle, serveMedia };
