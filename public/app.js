@@ -1,4 +1,4 @@
-/* ChasteStorage v0.12 — 原生前端 */
+/* ChasteStorage v0.13 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -30,7 +30,7 @@ const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added',
   boot: null, home: null, comics: [], total: 0, detail: null, profile: null,
   showAllTags: false, sidebar: false,
-  selectMode: false, selected: new Set(), randomRefresh: false, randomPool: null
+  selectMode: false, selected: new Set(), randomRefresh: false, randomPoolIds: null
 };
 
 /* ---------------- bootstrap / navigation ---------------- */
@@ -84,10 +84,10 @@ function applyPerRow() {
 }
 /** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
 async function loadHome() {
-  const h = await api('/api/home');
-  // 随机池只在「刷新 / 换一批」时重新抽取；改本数时只从同一批里取前 N 部
-  if (!state.randomRefresh && state.randomPool?.length) h.random = state.randomPool;
-  state.randomPool = h.random;
+  // 随机池只在「刷新 / 换一批」时重新抽取；其余时候按缓存的 id 顺序取回，自动剔除失联作品
+  const keepPool = !state.randomRefresh && state.randomPoolIds?.length;
+  const h = await api('/api/home' + (keepPool ? '?pool=' + state.randomPoolIds.join(',') : ''));
+  state.randomPoolIds = h.random.map(c => c.id);
   const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
   h.random = h.random.slice(0, per);
   state.home = h; state.randomRefresh = false;
@@ -119,14 +119,17 @@ async function render() {
 
 function card(c) {
   const sub = c.tags?.[0] || '';
-  const sel = state.selectMode;
-  const attrs = sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`;
-  return `<div class="card ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" ${attrs}>
-    <div class="card-cover">${c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>'}
-      ${sel ? `<span class="select-dot ${state.selected.has(c.id) ? 'on' : ''}"></span>`
-        : `<button class="card-fav ${c.favorite ? 'on' : ''}" data-fav="${c.id}" title="${c.favorite ? '取消收藏' : '收藏'}">${c.favorite ? '♥' : '♡'}</button>
+  const sel = state.selectMode && !c.lost;
+  const attrs = c.lost ? '' : (sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`);
+  const cover = c.lost ? '<div class="lost-cover"><span>关联漫画已失联</span></div>'
+    : (c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>');
+  const controls = sel ? `<span class="select-dot ${state.selected.has(c.id) ? 'on' : ''}"></span>`
+    : c.lost ? `<button class="card-detail" data-detail="${c.id}">详情</button>`
+    : `<button class="card-fav ${c.favorite ? 'on' : ''}" data-fav="${c.id}" title="${c.favorite ? '取消收藏' : '收藏'}">${c.favorite ? '♥' : '♡'}</button>
       <button class="card-del" data-delcomic="${c.id}" title="删除作品">×</button>
-      <button class="card-detail" data-detail="${c.id}">详情</button>`}</div>
+      <button class="card-detail" data-detail="${c.id}">详情</button>`;
+  return `<div class="card ${c.lost ? 'lost' : ''} ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" ${attrs}>
+    <div class="card-cover">${cover}${controls}</div>
     <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
     <div class="card-sub">${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
@@ -179,8 +182,9 @@ function viewDetail() {
     `<span class="chip add" data-addfield="${kind}">+</span>`;
   const dateLine = `上架日期：${c.publishDate || c.addedAt?.slice(0, 10) || '—'} · 页数 ${c.pageCount} · ${c.views || 0} 次阅读 · ${c.code || '无禁漫号'}`;
   return `<button class="detail-back" data-back>‹ 返回</button><div class="detail-title" style="margin-bottom:14px">${esc(c.title)}</div>
+  ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。把文件夹放回原书库并重新「+ 添加」即可恢复关联。</div>` : ''}
   <div class="detail">
-    <div class="detail-cover">${c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : ''}
+    <div class="detail-cover">${c.lost ? '<div class="detail-lost">关联漫画已失联</div>' : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '')}
       <div class="cover-foot">${esc(c.folderName)}<br>本地路径：${esc(c.path)}<br>${c.chapters?.length || 1} 个章节 · 共 ${c.pageCount} 页
       <div class="chapter-list">${(c.chapters || []).map(ch => `<span class="chip click" data-chapter="${ch.start}">${esc(ch.name)} (${ch.count})</span>`).join('')}</div></div>
     </div>
@@ -193,13 +197,13 @@ function viewDetail() {
         <span class="chip add" data-addfield="tags">+</span>${tags.length > 8 ? `<span class="chip all" id="toggleTags">${state.showAllTags ? '收起' : '显示全部'}</span>` : ''}</div></div>
       <div class="field"><label>作者</label><div class="field-values">${chips(c.authors, 'authors')}</div></div>
       <div class="detail-actions">
-        <button class="btn primary" data-read="${c.id}">开始阅读</button>
+        ${c.lost ? '<button class="btn" disabled>无法阅读（已失联）</button>' : `<button class="btn primary" data-read="${c.id}">开始阅读</button>`}
         <button class="btn" id="jumpReview">评论 (${c.reviews?.length || 0})</button>
         <button class="btn" id="importMeta">导入元数据</button>
-        <button class="btn ${c.favorite ? 'ghost-active' : ''}" data-fav="${c.id}">${c.favorite ? '★ 已收藏' : '☆ 收藏'}</button>
+        ${c.lost ? '' : `<button class="btn ${c.favorite ? 'ghost-active' : ''}" data-fav="${c.id}">${c.favorite ? '★ 已收藏' : '☆ 收藏'}</button>`}
         <button class="btn ${c.liked ? 'ghost-active' : ''}" data-like="${c.id}">${c.liked ? '♥ 已喜欢' : '♡ 喜欢'}</button>
         ${tags.length ? `<button class="btn" id="sameTag">搜同标签作品</button>` : ''}
-        <button class="btn danger" id="delComic">删除作品</button>
+        ${c.lost ? '' : '<button class="btn danger" id="delComic">删除作品</button>'}
       </div>
       ${c.description ? `<div class="description">${esc(c.description)}</div>` : '<div class="description" style="color:#bbb">暂无叙述，可在「导入元数据」或编辑要素里补充。</div>'}
       <div class="meta-line">${esc(dateLine)}</div>
@@ -298,37 +302,74 @@ function askDuplicate(n) {
   });
 }
 
-/* ---------------- 删除作品 / 批量删除 ---------------- */
-function confirmDelete(body, label) {
+/* ---------------- 删除 / 取消收藏 / 回收站 ---------------- */
+const RECYCLE_HINT = '如果不希望删除的本子占据本地内存，请手动选择清空回收站（项目目录下的 delete 文件夹）。';
+function knownComic(id) {
+  const pools = [state.comics, state.detail?.id === id ? [state.detail] : [],
+    ...Object.values(state.home || {}).filter(Array.isArray), state.profile?.favorites || []];
+  for (const p of pools) { const c = p.find(x => x.id === id); if (c) return c; }
+  return null;
+}
+function namesOf(ids) {
+  return ids.slice(0, 3).map(id => `「${esc(knownComic(id)?.title || id)}」`).join('、') + (ids.length > 3 ? ` 等 ${ids.length} 部` : '');
+}
+/** 统一决策弹窗：返回 'unfavorite' | 'recycle' | null */
+function askRemove(ids) {
   return new Promise(resolve => {
-    modal('删除作品', `<div style="font-size:13px;color:#666;line-height:1.9">${body}<br>
-      评分、书评与阅读记录会一并移除；<b>磁盘上的漫画文件夹和图片不会被删除</b>，之后仍可通过「+ 添加」重新加载。</div>`,
-      `<span class="spacer"></span><button class="btn" id="delCancel">取消</button><button class="btn danger-solid" id="delConfirm">${label}</button>`, true);
+    const favs = ids.filter(id => knownComic(id)?.favorite);
+    const others = ids.filter(id => !knownComic(id)?.favorite);
+    let body = `<div class="rm-list">`;
+    if (favs.length) body += `<div><b>收藏作品 ${favs.length} 部</b>：${namesOf(favs)}<br><span class="hint" style="margin:0">可选「仅取消收藏」，本地文件夹与全部数据不变</span></div>`;
+    if (others.length) body += `<div><b>其他作品 ${others.length} 部</b>：${namesOf(others)}<br><span class="hint" style="margin:0">一律移入回收站，保留评分书评并标记「关联漫画已失联」</span></div>`;
+    body += `</div><div class="hint">移入回收站会把漫画文件夹移到 <b>delete/</b>，评分、书评、标签与阅读记录都会保留；作品本身不再可阅读。${RECYCLE_HINT}</div>`;
+    const foot = `<span class="spacer"></span><button class="btn" id="delCancel">取消</button>` +
+      (favs.length ? `<button class="btn primary" id="delUnfav">仅取消收藏</button>` : '') +
+      `<button class="btn danger-solid" id="delRecycle">${favs.length ? '全部移入回收站' : `移入回收站 (${others.length})`}</button>`;
+    modal('删除作品', body, foot);
     const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
-    pendingConfirm = () => done(false);
-    $('#delCancel').onclick = () => done(false);
-    $('#delConfirm').onclick = () => done(true);
-    document.querySelector('.modal-close').onclick = () => done(false);
+    pendingConfirm = () => done(null);
+    $('#delCancel').onclick = () => done(null);
+    if (favs.length) $('#delUnfav').onclick = () => done('unfavorite');
+    $('#delRecycle').onclick = () => done('recycle');
+    document.querySelector('.modal-close').onclick = () => done(null);
   });
 }
-const askDelete = title => confirmDelete(`确定从书库中移除「<b style="color:#333">${esc(title)}</b>」？`, '删除作品');
-const askDeleteBatch = n => confirmDelete(`确定删除选中的 <b style="color:#d9534f">${n}</b> 部作品？`, `删除 ${n} 部`);
-async function deleteComic(id, title) {
+async function applyRemove(ids, action) {
+  const favs = ids.filter(id => knownComic(id)?.favorite);
+  const others = ids.filter(id => !knownComic(id)?.favorite);
+  const toRecycle = action === 'recycle' ? ids : others;
+  const toUnfav = action === 'unfavorite' ? favs : [];
+  let unfavorited = 0, moved = 0, failed = [];
+  if (toUnfav.length) unfavorited = (await api('/api/comics/unfavorite', { method: 'POST', body: { ids: toUnfav } })).unfavorited;
+  if (toRecycle.length) {
+    const r = await api('/api/comics/recycle', { method: 'POST', body: { ids: toRecycle } });
+    moved = r.moved; failed = r.failed || [];
+  }
+  closeReader();
+  await bootstrap();
+  if (moved || unfavorited || failed.length) {
+    const parts = [];
+    if (unfavorited) parts.push(`已取消收藏 <b>${unfavorited}</b> 部`);
+    if (moved) parts.push(`已移入回收站 <b>${moved}</b> 部，评分与书评保留`);
+    if (failed.length) parts.push(`<span style="color:#d9534f">${failed.length} 部失败：${esc(failed.map(f => f.title + '(' + f.error + ')').join('；'))}</span>`);
+    modal('操作完成', `<div class="hint" style="margin:0 0 8px;font-size:13px">${parts.join('<br>')}</div>` +
+      (moved ? `<div class="hint">${RECYCLE_HINT}<br>把文件夹放回原书库并重新「+ 添加」，即可恢复关联。</div>` : ''),
+      `<span class="spacer"></span><button class="btn primary" data-close>知道了</button>`, true);
+  }
+  return { unfavorited, moved };
+}
+async function deleteComic(id) {
   try {
-    const c = title ? { title } : await api('/api/comics/' + encodeURIComponent(id));
-    if (!await askDelete(c.title)) return;
-    const r = await api('/api/comics/' + encodeURIComponent(id), { method: 'DELETE' });
-    closeReader();
+    if (!knownComic(id)) state.comics.push(await api('/api/comics/' + encodeURIComponent(id)));
+    const action = await askRemove([id]);
+    if (!action) return;
+    await applyRemove([id], action);
     state.selected.delete(id);
-    await bootstrap();
-    if (state.view === 'detail' && state.comicId === id) go('library');
-    else await render();
-    toast(`已移除「${r.title}」，本地文件未改动`);
   } catch (e) { toast(e.message); }
 }
 function deleteBar() {
   const n = state.selected.size;
-  return `<div class="delete-bar"><b>删除模式</b><span class="db-hint">按住左键拖拽框选，或点封面右上角的圆圈单独选择</span>
+  return `<div class="delete-bar"><b>删除模式</b><span class="db-hint">框选或点圆圈选择；收藏作品可取消收藏或移入回收站，其他作品移入回收站</span>
     <span class="spacer"></span><span class="sel-count">已选 <b id="selCount">${n}</b> 部</span>
     <button class="btn small" id="selAll">全选</button>
     <button class="btn small danger-solid" id="delSelected" ${n ? '' : 'disabled'}>删除选中</button>
@@ -358,12 +399,13 @@ function updateSelectionUI() {
 }
 async function deleteSelected() {
   const ids = [...state.selected];
-  if (!ids.length || !await askDeleteBatch(ids.length)) return;
+  if (!ids.length) return;
+  const action = await askRemove(ids);
+  if (!action) return;
   try {
-    const r = await api('/api/comics/batch-delete', { method: 'POST', body: { ids } });
+    await applyRemove(ids, action);
     state.selectMode = false; state.selected.clear();
-    await bootstrap();
-    toast(`已移除 ${r.removed} 部作品，本地文件未改动`);
+    await render();
   } catch (e) { toast(e.message); }
 }
 /* 左键按住框选 */
@@ -418,7 +460,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.12 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.13 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -433,6 +475,7 @@ function openSortMenu() {
 let reader = null;
 async function openReader(id, page = 0) {
   const c = await api('/api/comics/' + encodeURIComponent(id));
+  if (c.lost || !c.pageUrls?.length) return toast('关联漫画已失联，无法阅读');
   reader = { comic: c, index: Math.min(page, c.pageUrls.length - 1) };
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
@@ -523,7 +566,7 @@ document.addEventListener('click', async e => {
   if (btn.id === 'avatarBtn') return go('profile');
   if (btn.id === 'refreshBtn') { state.randomRefresh = true; return bootstrap(); }
   if (btn.id === 'sortBtn') return openSortMenu();
-  if (btn.id === 'reroll') { state.randomPool = (await api('/api/comics?sort=random')).items.slice(0, 12); return render(); }
+  if (btn.id === 'reroll') { state.randomPoolIds = (await api('/api/comics?sort=random')).items.filter(c => !c.lost).slice(0, 12).map(c => c.id); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
   if (btn.id === 'toggleTags') { state.showAllTags = !state.showAllTags; return render(); }
   if (btn.id === 'jumpReview') { $('#reviewText')?.focus(); $('#reviewText')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
