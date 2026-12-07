@@ -114,7 +114,7 @@ function section(title, list, extra = '') {
 function viewHome() {
   const h = state.home;
   const any = h.topRated.length + h.favorites.length + h.random.length + h.newlyAdded.length;
-  if (!any) return `<div class="page-head"><h1>首页</h1></div><div class="empty"><span class="big">◫</span>书库还是空的<br>点击右上角「+ 添加书库」选择本地漫画文件夹</div>`;
+  if (!any) return `<div class="page-head"><h1>首页</h1></div><div class="empty"><span class="big">◫</span>书库还是空的<br>点击右上角「+ 添加」选择本地漫画文件夹</div>`;
   return `<div class="page-head"><h1>首页</h1><span class="sub">共 ${state.boot.stats.comics} 部作品 · ${state.boot.stats.pages} 页</span></div>` +
     section('推荐高分作品', h.topRated) + section('收藏作品', h.favorites) +
     section('随机推荐', h.random, '<button class="more" id="reroll">换一批 ↻</button>') + section('最近添加', h.newlyAdded);
@@ -365,7 +365,6 @@ document.addEventListener('click', async e => {
     await bootstrap(); toast('标签已添加');
   });
   if (btn.id === 'addBtn') return openAddMenu();
-  if (btn.id === 'addLibraryBtn') return addLocalFolder();
   if (btn.id === 'avatarBtn') return go('profile');
   if (btn.id === 'refreshBtn') { await bootstrap(); return render(); }
   if (btn.id === 'sortBtn') return openSortMenu();
