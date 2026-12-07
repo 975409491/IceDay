@@ -1,4 +1,4 @@
-/* ChasteStorage v0.24 — 原生前端 */
+/* ChasteStorage v0.25 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -32,6 +32,7 @@ const ic = {
 const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added', folderPath: '', collectionId: '',
   boot: null, home: null, comics: [], total: 0, detail: null, profile: null, recycle: null, bookmarks: null,
+  recommend: null, recommendFor: '', showAllRecommend: false,
   showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
   selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
   moveTarget: 'default'
@@ -118,12 +119,20 @@ async function render() {
   const content = $('#content');
   if (v !== 'settings' && hotkeyCapture) hotkeyCapture = false; // 离开设置页取消录入
   if (v !== 'reader') closeReader();
-  if (['recycle', 'bookmarks'].includes(v) && state.selectMode) { state.selectMode = false; state.selected.clear(); }
+  if (['recycle', 'bookmarks', 'detail'].includes(v) && state.selectMode) { state.selectMode = false; state.selected.clear(); }
   try {
     if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
     else if (v === 'recycle') { state.recycle = await api('/api/recycle'); content.innerHTML = viewRecycle(); }
     else if (v === 'bookmarks') { state.bookmarks = await api('/api/bookmarks'); content.innerHTML = viewBookmarks(); }
-    else if (v === 'detail') { state.detail = await api('/api/comics/' + encodeURIComponent(state.comicId)); content.innerHTML = viewDetail(); }
+    else if (v === 'detail') {
+      if (state.recommendFor !== state.comicId) { state.showAllRecommend = false; state.recommendFor = state.comicId; }
+      const url = '/api/comics/' + encodeURIComponent(state.comicId);
+      const [detail, rec] = await Promise.all([
+        api(url), api(url + '/recommendations').catch(() => ({ items: [], total: 0 }))
+      ]);
+      state.detail = detail; state.recommend = rec;
+      content.innerHTML = viewDetail();
+    }
     else if (v === 'profile' || v === 'settings') {
       state.profile = await api('/api/profile');
       content.innerHTML = v === 'profile' ? viewProfile() : viewSettings();
@@ -149,8 +158,8 @@ async function render() {
   renderTags();
 }
 
-function card(c) {
-  const sub = c.tags?.[0] || '';
+function card(c, subText, subTitle) {
+  const sub = subText === undefined ? (c.tags?.[0] || '') : subText;
   const sel = state.selectMode && !c.lost && (state.selectKind !== 'move' || c.favorite);
   const attrs = c.lost ? '' : (sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`);
   const cover = c.lost ? '<div class="lost-cover"><span>关联漫画已失联</span></div>'
@@ -163,7 +172,7 @@ function card(c) {
   return `<div class="card ${c.lost ? 'lost' : ''} ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" ${attrs}>
     <div class="card-cover">${cover}${controls}</div>
     <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
-    <div class="card-sub">${sub ? esc(sub) : '&nbsp;'}</div>
+    <div class="card-sub"${subTitle ? ` title="${esc(subTitle)}"` : ''}>${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
 }
 /** 网格列数始终等于设置里的「每行本数」，作品数量不影响封面大小。
@@ -328,7 +337,22 @@ function viewDetail() {
         <span>${esc(r.createdAt.slice(0, 10))}</span><span class="del" data-delreview="${r.id}">删除</span></div>
         <div class="rtext">${esc(r.text)}</div></div>`).join('') || '<div class="hint">暂无书评</div>'}</div>
     </div>
-  </div>`;
+  </div>` + viewRecommendations();
+}
+
+/** 详情下方：按共同分类标签数量推荐相似漫画。 */
+function viewRecommendations() {
+  const r = state.recommend || { items: [], total: 0 };
+  const all = r.items || [];
+  const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  const list = state.showAllRecommend ? all : all.slice(0, per);
+  const extra = all.length > per
+    ? `<button class="more" id="toggleRecommend">${state.showAllRecommend ? '收起' : '显示全部 ' + all.length + ' 部 ↗'}</button>` : '';
+  const head = `<div class="section"><h2>相似标签推荐${extra}</h2>`;
+  if (!list.length) return head + '<div class="hint" style="margin-top:-4px">暂无拥有共同分类标签的作品；补充本作的分类标签后，这里会列出相似的漫画。</div></div>';
+  const tip = r.total > all.length ? `，当前列出前 ${all.length} 部` : '';
+  return head + `<div class="hint" style="margin:-6px 0 12px">按共同分类标签数量排序，共 ${r.total} 部相似作品${tip}</div>` +
+    gridOpen() + list.map(c => card(c, `共同 ${c.sharedCount} 个标签`, '共同标签：' + (c.sharedTags || []).join('、'))).join('') + '</div></div>';
 }
 
 /* ---------------- modal helpers ---------------- */
@@ -924,7 +948,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.24 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.25 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -1499,6 +1523,7 @@ document.addEventListener('click', async e => {
   if (btn.id === 'reroll') { state.randomPoolIds = (await api('/api/comics?sort=random')).items.filter(c => !c.lost).slice(0, 12).map(c => c.id); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
   if (btn.id === 'toggleTags') { state.showAllTags = !state.showAllTags; return render(); }
+  if (btn.id === 'toggleRecommend') { state.showAllRecommend = !state.showAllRecommend; return render(); }
   if (btn.id === 'jumpReview') { $('#reviewText')?.focus(); $('#reviewText')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
   if (btn.id === 'submitReview') {
     const text = $('#reviewText').value.trim(); if (!text) return toast('请先写点什么');
