@@ -6,14 +6,16 @@ const store = require('./store');
 const { scanRoot, browseFolders, collectPages } = require('./scanner');
 const { comicFromEntry, applyMetadata, enrich, parseMetadataHtml } = require('./metadata');
 const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, naturalCompare } = require('./util');
+const { recycleIds, DELETE_DIR } = require('./recycle');
 
 const previewRoots = new Set();
 
 function publicComic(c, withPages = false) {
   const o = Object.assign({}, c);
   delete o.pages;
-  o.coverUrl = fileUrl(c.cover);
-  if (withPages) o.pageUrls = (collectPages(c.path).pages || []).map(fileUrl);
+  o.lost = !!c.lost;
+  o.coverUrl = c.lost ? '' : fileUrl(c.cover);
+  if (withPages) o.pageUrls = c.lost ? [] : (collectPages(c.path).pages || []).map(fileUrl);
   return o;
 }
 
@@ -60,7 +62,7 @@ function queryComics(params) {
 }
 
 function previewEntry(e, batchConflict) {
-  const conflict = batchConflict || store.comics.find(c => c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase());
+  const conflict = batchConflict || store.comics.find(c => !c.lost && (c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase()));
   return {
     id: e.id, title: e.title, code: e.code, folderName: e.folderName,
     pageCount: e.pageCount, coverUrl: fileUrl(e.cover), bracketTags: e.bracketTags,
@@ -81,6 +83,8 @@ async function handle(req, res, u) {
         comics: store.comics.length,
         pages: store.comics.reduce((s, c) => s + c.pageCount, 0),
         favorites: store.comics.filter(c => c.favorite).length,
+        lost: store.comics.filter(c => c.lost).length,
+        deleteDir: DELETE_DIR,
         reviews: store.comics.reduce((s, c) => s + (c.reviews || []).length, 0),
         rated: store.comics.filter(c => c.rating > 0).length
       }
@@ -93,13 +97,17 @@ async function handle(req, res, u) {
   }
 
   if (p === '/api/home' && method === 'GET') {
-    const all = store.comics;
+    const all = store.comics.filter(c => !c.lost);
     const take = Math.max(2, Math.min(12, Number(store.settings.perRow) || 8));
     return sendJson(res, 200, {
       topRated: sortComics(all.filter(c => c.rating > 0), 'rating').slice(0, take).map(c => publicComic(c)),
       newlyAdded: sortComics(all, 'added').slice(0, take).map(c => publicComic(c)),
       favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, take).map(c => publicComic(c)),
-      random: sortComics(all, 'random').slice(0, 12).map(c => publicComic(c))
+      random: (() => {
+        const pool = (u.searchParams.get('pool') || '').split(',').filter(Boolean);
+        const picked = pool.length ? pool.map(id => store.comic(id)).filter(c => c && !c.lost) : sortComics(all, 'random').slice(0, 12);
+        return picked.slice(0, 12).map(c => publicComic(c));
+      })()
     });
   }
 
@@ -139,6 +147,22 @@ async function handle(req, res, u) {
     const titles = ids.map(id => store.comic(id)).filter(Boolean).map(c => c.title);
     const removed = store.removeComics(ids);
     return sendJson(res, 200, { removed, titles });
+  }
+
+  if (p === '/api/comics/unfavorite' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    const titles = [];
+    for (const id of ids) {
+      const c = store.comic(id);
+      if (c && c.favorite) { c.favorite = false; titles.push(c.title); }
+    }
+    if (titles.length) store.save();
+    return sendJson(res, 200, { unfavorited: titles.length, titles });
+  }
+
+  if (p === '/api/comics/recycle' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    return sendJson(res, 200, recycleIds(ids));
   }
 
   const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|progress|refresh|shelfTag)$/);
@@ -224,7 +248,21 @@ async function handle(req, res, u) {
     for (const e of entries) {
       const batchConflict = addedTitles.has(e.title.toLowerCase())
         ? { id: '', title: e.title, folderName: e.folderName } : null;
-      const existing = batchConflict || store.comics.find(c => c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase());
+      // 从回收站还原的文件夹：恢复原来的失联记录，保留评分/书评等数据
+      const lost = store.comics.find(c => c.lost && (c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase()));
+      if (lost) {
+        const fresh = comicFromEntry(e);
+        Object.assign(lost, {
+          path: fresh.path, folderPath: fresh.path, folderName: fresh.folderName,
+          cover: fresh.cover, pageCount: fresh.pageCount, chapters: fresh.chapters, folderRoot: root
+        });
+        delete lost.lost; delete lost.recycledPath; delete lost.recycledAt;
+        store.save();
+        addedTitles.add(e.title.toLowerCase());
+        added.push(previewEntry(e));
+        continue;
+      }
+      const existing = batchConflict || store.comics.find(c => !c.lost && (c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase()));
       if (existing) {
         if (skipDuplicates || !body.overwrite) { skipped.push(previewEntry(e, batchConflict)); continue; }
       }
@@ -232,9 +270,10 @@ async function handle(req, res, u) {
       if (body.html) applyMetadata(comic, parseMetadataHtml(body.html, comic.code), 'html');
       await enrich(comic, { settings });
       comic.folderRoot = root;
+      const item = previewEntry(e);
       store.upsertComic(comic);
       addedTitles.add(e.title.toLowerCase());
-      added.push(previewEntry(e));
+      added.push(item);
     }
     store.addFolder(root);
     return sendJson(res, 200, { added: added.length, skipped: skipped.length, entries: added, conflicts: skipped, root });
