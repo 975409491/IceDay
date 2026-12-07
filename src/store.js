@@ -16,6 +16,7 @@ const DEFAULT = () => ({
   collections: [{ id: 'default', name: '默认收藏夹', builtin: true }], // 收藏夹（default 为内置）
   shelfTags: [],     // 左栏用户自建的筛选标签
   readerThemes: [],  // 保存的阅读背景方案
+  bookmarks: [],     // 书签：{ id, comicId, page, reason, createdAt, updatedAt }
   user: { name: '本地用户', avatar: '' },
   settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
     readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5,
@@ -74,6 +75,7 @@ class Store {
       d.settings = Object.assign(DEFAULT().settings, raw.settings || {});
       if (!HABIT_IDS.has(d.settings.defaultHabitId)) d.settings.defaultHabitId = DEFAULT_HABIT_ID;
       if (!Array.isArray(d.readerThemes)) d.readerThemes = [];
+      if (!Array.isArray(d.bookmarks)) d.bookmarks = [];
       return d;
     } catch (_) {
       return DEFAULT();
@@ -90,6 +92,7 @@ class Store {
   get folders() { return this.data.folders; }
   get shelfTags() { return this.data.shelfTags; }
   get collections() { return this.data.collections; }
+  get bookmarks() { return this.data.bookmarks; }
   get settings() { return this.data.settings; }
 
   comic(id) { return this.data.comics.find(c => c.id === id); }
