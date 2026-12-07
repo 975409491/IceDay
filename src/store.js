@@ -14,8 +14,10 @@ const DEFAULT = () => ({
   folders: [],       // 已添加的书库根目录
   collections: [{ id: 'default', name: '默认收藏夹', builtin: true }], // 收藏夹（default 为内置）
   shelfTags: [],     // 左栏用户自建的筛选标签
+  readerThemes: [],  // 保存的阅读背景方案
   user: { name: '本地用户', avatar: '' },
-  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8 },
+  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
+    readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '' },
   createdAt: nowISO()
 });
 
@@ -66,7 +68,10 @@ class Store {
   load() {
     try {
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-      return Object.assign(DEFAULT(), raw);
+      const d = Object.assign(DEFAULT(), raw);
+      d.settings = Object.assign(DEFAULT().settings, raw.settings || {});
+      if (!Array.isArray(d.readerThemes)) d.readerThemes = [];
+      return d;
     } catch (_) {
       return DEFAULT();
     }
