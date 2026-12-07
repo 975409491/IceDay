@@ -1,0 +1,90 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { nowISO } = require('./util');
+
+const DATA_DIR = path.join(__dirname, '..', 'data');
+const DATA_FILE = path.join(DATA_DIR, 'library.json');
+
+const DEFAULT = () => ({
+  version: 1,
+  comics: [],
+  folders: [],       // 已添加的书库根目录
+  shelfTags: [],     // 左栏用户自建的筛选标签
+  user: { name: '本地用户', avatar: '' },
+  settings: { metadataProvider: 'local', onlineMetadata: false },
+  createdAt: nowISO()
+});
+
+class Store {
+  constructor() {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    this.data = this.load();
+  }
+
+  load() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      return Object.assign(DEFAULT(), raw);
+    } catch (_) {
+      return DEFAULT();
+    }
+  }
+
+  save() {
+    const tmp = DATA_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+    fs.renameSync(tmp, DATA_FILE);
+  }
+
+  get comics() { return this.data.comics; }
+  get folders() { return this.data.folders; }
+  get shelfTags() { return this.data.shelfTags; }
+  get settings() { return this.data.settings; }
+
+  comic(id) { return this.data.comics.find(c => c.id === id); }
+
+  upsertComic(comic) {
+    const i = this.data.comics.findIndex(c => c.id === comic.id);
+    if (i >= 0) this.data.comics[i] = Object.assign({}, this.data.comics[i], comic);
+    else this.data.comics.push(comic);
+    this.save();
+    return this.comic(comic.id);
+  }
+
+  addFolder(p) {
+    if (!this.data.folders.some(f => f.path.toLowerCase() === p.toLowerCase())) {
+      this.data.folders.push({ path: p, addedAt: nowISO() });
+      this.save();
+    }
+  }
+
+  addShelfTag(tag) {
+    if (!this.data.shelfTags.some(t => t.toLowerCase() === tag.toLowerCase())) {
+      this.data.shelfTags.push(tag);
+      this.save();
+    }
+  }
+
+  removeShelfTag(tag) {
+    this.data.shelfTags = this.data.shelfTags.filter(t => t.toLowerCase() !== tag.toLowerCase());
+    this.save();
+  }
+
+  /** All distinct tags & authors collected from comic metadata. */
+  facets() {
+    const tags = new Map();
+    const authors = new Map();
+    for (const c of this.data.comics) {
+      for (const t of c.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
+      for (const a of c.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
+    }
+    return {
+      tags: [...tags.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+      authors: [...authors.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+    };
+  }
+}
+
+module.exports = new Store();
