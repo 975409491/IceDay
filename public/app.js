@@ -1,4 +1,4 @@
-/* ChasteStorage v0.25 — 原生前端 */
+/* ChasteStorage v0.26 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -33,6 +33,7 @@ const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added', folderPath: '', collectionId: '',
   boot: null, home: null, comics: [], total: 0, detail: null, profile: null, recycle: null, bookmarks: null,
   recommend: null, recommendFor: '', showAllRecommend: false,
+  backStack: [], restoreScroll: 0,
   showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
   selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
   moveTarget: 'default'
@@ -49,11 +50,41 @@ async function bootstrap() {
 function applyHash() {
   const [v, arg] = location.hash.replace(/^#/, '').split('/');
   if (!['home', 'library', 'favorites', 'bookmarks', 'profile', 'settings', 'tag', 'detail', 'recycle', 'folder', 'collection'].includes(v)) return;
+  if (v === 'detail') {
+    const id = arg || '';
+    if (state.view !== 'detail' || state.comicId !== id) pushBack();
+  } else {
+    // 浏览器后退离开详情时也还原列表滚动位置
+    if (state.view === 'detail' && v !== 'detail') state.restoreScroll = state.backStack.at(-1)?.scrollTop || 0;
+    state.backStack = [];
+  }
   Object.assign(state, { view: v, comicId: '', tag: '', folderPath: '', collectionId: '' });
   if (v === 'tag') state.tag = decodeURIComponent(arg || '');
   if (v === 'detail') state.comicId = arg || '';
   if (v === 'folder') state.folderPath = decodeURIComponent(arg || '');
   if (v === 'collection') state.collectionId = arg || '';
+}
+/** 记录进入详情前的界面状态，包含列表滚动位置。 */
+function captureBack() {
+  return {
+    view: state.view, comicId: state.comicId, tag: state.tag, q: state.q, sort: state.sort,
+    folderPath: state.folderPath, collectionId: state.collectionId, scrollTop: $('#content').scrollTop
+  };
+}
+function pushBack() {
+  state.backStack.push(captureBack());
+  if (state.backStack.length > 30) state.backStack.shift();
+}
+/** 详情「返回」：回到进入详情前的界面（含搜索词、排序、分组与滚动位置）。 */
+function goBack() {
+  const b = state.backStack.pop();
+  if (!b) return go('home', {}, true);
+  if (b.view !== 'detail') state.backStack = [];
+  state.restoreScroll = b.scrollTop || 0;
+  return go(b.view, {
+    comicId: b.view === 'detail' ? b.comicId : '', tag: b.tag, q: b.q, sort: b.sort,
+    folderPath: b.folderPath, collectionId: b.collectionId
+  }, true);
 }
 function updateHash() {
   const v = state.view;
@@ -62,7 +93,13 @@ function updateHash() {
     : '#' + v;
   if (location.hash !== h) history.replaceState(null, '', h);
 }
-function go(view, extra = {}) {
+function go(view, extra = {}, noHistory = false) {
+  if (!noHistory) {
+    if (view === 'detail') {
+      const id = extra.comicId || '';
+      if (state.view !== 'detail' || state.comicId !== id) pushBack();
+    } else state.backStack = [];
+  }
   Object.assign(state, { view, comicId: '', tag: '', folderPath: '', collectionId: '', ...extra });
   $('#overlay').hidden = true;
   updateHash(); renderNav(); render();
@@ -150,7 +187,10 @@ async function render() {
       content.innerHTML = viewGrid();
     }
   } catch (e) { content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
-  content.scrollTop = 0;
+  const sc = state.restoreScroll || 0; state.restoreScroll = 0;
+  content.scrollTop = sc;
+  // 图片会陆续加载，晚一帧再校正一次，确保回到原来的滚动位置
+  if (sc) requestAnimationFrame(() => { if ($('#content').scrollTop < sc) $('#content').scrollTop = sc; });
   $('#content').classList.toggle('select-mode', state.selectMode);
   $('#manageBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'delete');
   $('#moveBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'move');
@@ -948,7 +988,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.25 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.26 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -1426,7 +1466,7 @@ document.addEventListener('click', async e => {
   }
   if (d.folder) { state.expanded.library = true; return go('folder', { folderPath: d.folder }); }
   if (d.collection) { state.expanded.favorites = true; return go('collection', { collectionId: d.collection }); }
-  if (d.back) return go('library');
+  if ('back' in d) return goBack();
   if (d.read) return openReader(d.read).catch(x => toast(x.message));
   if (d.bmread) return openBookmark(d.bmread);
   if (d.bmedit) return editBookmarkReason(d.bmedit);
