@@ -94,11 +94,12 @@ async function handle(req, res, u) {
 
   if (p === '/api/home' && method === 'GET') {
     const all = store.comics;
+    const take = Math.max(2, Math.min(12, Number(store.settings.perRow) || 8));
     return sendJson(res, 200, {
-      topRated: sortComics(all.filter(c => c.rating > 0), 'rating').slice(0, 6).map(c => publicComic(c)),
-      newlyAdded: sortComics(all, 'added').slice(0, 6).map(c => publicComic(c)),
-      favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, 6).map(c => publicComic(c)),
-      random: sortComics(all, 'random').slice(0, 6).map(c => publicComic(c))
+      topRated: sortComics(all.filter(c => c.rating > 0), 'rating').slice(0, take).map(c => publicComic(c)),
+      newlyAdded: sortComics(all, 'added').slice(0, take).map(c => publicComic(c)),
+      favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, take).map(c => publicComic(c)),
+      random: sortComics(all, 'random').slice(0, 12).map(c => publicComic(c))
     });
   }
 
