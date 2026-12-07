@@ -1,0 +1,8 @@
+node_modules/
+data/*.json
+data/*.json.bak
+*.log
+.DS_Store
+Thumbs.db
+.tmp-test/
+.workbuddy/
