@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { nowISO, idFrom } = require('./util');
 const { parseFolderName } = require('./scanner');
+const { DEFAULT_HABIT_ID, HABIT_IDS } = require('./habits');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DATA_FILE = path.join(DATA_DIR, 'library.json');
@@ -17,7 +18,8 @@ const DEFAULT = () => ({
   readerThemes: [],  // 保存的阅读背景方案
   user: { name: '本地用户', avatar: '' },
   settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
-    readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5 },
+    readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5,
+    defaultHabitId: DEFAULT_HABIT_ID },
   createdAt: nowISO()
 });
 
@@ -70,6 +72,7 @@ class Store {
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
       const d = Object.assign(DEFAULT(), raw);
       d.settings = Object.assign(DEFAULT().settings, raw.settings || {});
+      if (!HABIT_IDS.has(d.settings.defaultHabitId)) d.settings.defaultHabitId = DEFAULT_HABIT_ID;
       if (!Array.isArray(d.readerThemes)) d.readerThemes = [];
       return d;
     } catch (_) {
