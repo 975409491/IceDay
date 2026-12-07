@@ -126,6 +126,20 @@ async function handle(req, res, u) {
     return sendJson(res, 200, publicComic(c, true));
   }
 
+  if (detail && method === 'DELETE') {
+    const c = store.comic(decodeURIComponent(detail[1]));
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    const removed = store.removeComic(c.id);
+    return sendJson(res, 200, { removed, title: c.title });
+  }
+
+  if (p === '/api/comics/batch-delete' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    const titles = ids.map(id => store.comic(id)).filter(Boolean).map(c => c.title);
+    const removed = store.removeComics(ids);
+    return sendJson(res, 200, { removed, titles });
+  }
+
   const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|progress|refresh|shelfTag)$/);
   if (action && method === 'POST') {
     const c = store.comic(decodeURIComponent(action[1]));
