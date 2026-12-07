@@ -1,4 +1,4 @@
-/* ChasteStorage v0.23 — 原生前端 */
+/* ChasteStorage v0.24 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -924,7 +924,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.23 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.24 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -1021,8 +1021,141 @@ function openReaderAutoMenu(btn) {
 }
 function habitDirHint(dir) {
   return dir === 'rtl' ? '← 下一页 · → 上一页'
-    : dir === 'down' ? '↓ 下一页 · ↑ 上一页（可滚轮）'
+    : dir === 'down' ? '↓ 平滑下滚 · ↑ 平滑上滚（滚轮 / 长按）'
       : '→ 下一页 · ← 上一页';
+}
+/* ----- 向下阅读：连续纵向滚动 + 平滑过渡 ----- */
+const WHEEL_MERGE = 90;      // 同一手势内连续 wheel 的合并窗口（远短于原先 350ms 硬冷却）
+const WHEEL_UNIT = 100;      // 累积多少像素的 delta 算再滚一屏
+const KEY_HOLD_DELAY = 220;  // 按住方向键多久后进入缓慢连续滚动（等首次过渡动画走完）
+const KEY_HOLD_SPEED = 14;   // 连续滚动每帧像素（约 1.2~1.5 秒过一屏）
+const scr = { raf: 0, driving: false, group: 0, tops: [], from: 0, to: 0, t0: 0, dur: 0 };
+const wheelState = { last: 0, accum: 0, steps: 0 };
+const hold = { dir: 0, raf: 0, start: 0, last: 0 };
+let progressAt = 0, lastProgressPage = -1, topRefreshRaf = 0;
+
+function scrollEl() { return $('#rScroll'); }
+function groupCount() { return reader ? Math.ceil(reader.comic.pageUrls.length / habitStep()) : 0; }
+function clampGroup(g) { return Math.max(0, Math.min(groupCount() - 1, Math.round(g))); }
+function maxScroll() { const s = scrollEl(); return s ? Math.max(0, s.scrollHeight - s.clientHeight) : 0; }
+function setScreenHeight() { const p = $('#rPages'), s = scrollEl(); if (p && s) p.style.setProperty('--screen-h', s.clientHeight + 'px'); }
+function refreshTops() {
+  const s = scrollEl(), p = $('#rPages'); if (!s || !p) return;
+  const base = s.getBoundingClientRect().top - s.scrollTop;
+  scr.tops = [...p.children].map(el => el.getBoundingClientRect().top - base);
+}
+function scheduleTopRefresh() {
+  if (topRefreshRaf) return;
+  topRefreshRaf = requestAnimationFrame(() => {
+    topRefreshRaf = 0;
+    if (habit().direction !== 'down' || !scrollEl()) return;
+    refreshTops();
+    if (scr.raf) scr.to = Math.min(scr.tops[scr.group] ?? 0, maxScroll());
+  });
+}
+function cancelScrollAnim() {
+  if (scr.raf) { cancelAnimationFrame(scr.raf); scr.raf = 0; }
+  scr.driving = false;
+}
+function visibleGroup() {
+  const s = scrollEl(); if (!s) return 0;
+  const mid = s.scrollTop + s.clientHeight * .5;
+  let g = 0;
+  for (let k = 0; k < scr.tops.length; k++) { if (scr.tops[k] <= mid + 1) g = k; else break; }
+  return clampGroup(g);
+}
+function maybeProgress(page, force = false) {
+  const now = performance.now();
+  if (!force && lastProgressPage !== -1 && now - progressAt < 400) return;
+  progressAt = now;
+  if (lastProgressPage === page) return;
+  lastProgressPage = page;
+  api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page } }).catch(() => {});
+}
+function flushProgress() { if (reader) maybeProgress(reader.index, true); }
+/** 信息栏、页码输入、进度与书签按钮跟随当前显示的一组。 */
+function updatePageInfo(index) {
+  const urls = reader.comic.pageUrls, b = Math.min(index + habitStep() - 1, urls.length - 1);
+  $('#rCount').textContent = b > index ? `${index + 1}-${b + 1} / ${urls.length}` : `${index + 1} / ${urls.length}`;
+  $('#rTotal').textContent = `/ ${urls.length}`;
+  $('#rPage').value = index + 1;
+  maybeProgress(index);
+  updateBookmarkBtn();
+}
+function syncVisibleGroup() {
+  if (!reader || habit().direction !== 'down') return;
+  const g = visibleGroup();
+  if (reader.index !== g * habitStep()) { reader.index = g * habitStep(); updatePageInfo(reader.index); }
+  else if (lastProgressPage === -1) updatePageInfo(reader.index);
+}
+function animateTo(to, dur) {
+  cancelScrollAnim();
+  const s = scrollEl(); if (!s) return;
+  to = Math.max(0, Math.min(to, maxScroll()));
+  const from = s.scrollTop;
+  if (dur === 0 || Math.abs(to - from) < 1) { s.scrollTop = to; syncVisibleGroup(); flushProgress(); return; }
+  scr.from = from; scr.to = to; scr.t0 = performance.now(); scr.dur = dur; scr.driving = true;
+  const tick = now => {
+    const s2 = scrollEl();
+    if (!s2) { scr.raf = 0; scr.driving = false; return; }
+    const p = Math.min(1, (now - scr.t0) / scr.dur);
+    const e = p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+    scr.driving = true;
+    s2.scrollTop = scr.from + (scr.to - scr.from) * e;
+    syncVisibleGroup();
+    if (p < 1) scr.raf = requestAnimationFrame(tick);
+    else { scr.raf = 0; scr.driving = false; syncVisibleGroup(); flushProgress(); }
+  };
+  scr.raf = requestAnimationFrame(tick);
+}
+function scrollToGroup(g, dur) {
+  if (habit().direction !== 'down') return;
+  g = clampGroup(g);
+  const s = scrollEl(); if (!s) return;
+  if (scr.tops.length !== groupCount()) refreshTops();
+  scr.group = g;
+  const to = Math.min(scr.tops[g] ?? 0, maxScroll());
+  const d = dur === 0 ? 0 : (dur ?? Math.min(700, Math.max(260, 260 + Math.abs(to - s.scrollTop) / Math.max(1, s.clientHeight) * 150)));
+  animateTo(to, d);
+}
+function scrollByGroups(d) { return scrollToGroup(scr.group + d); }
+/** 滚轮：首下立即响应，同手势内的小 delta 合并，独立两次滚轮叠加成两屏。 */
+function onReaderWheel(e) {
+  const now = performance.now();
+  const fresh = now - wheelState.last > WHEEL_MERGE;
+  if (fresh) { wheelState.accum = 0; wheelState.steps = 0; scrollByGroups(e.deltaY > 0 ? 1 : -1); }
+  wheelState.last = now;
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? ($('#rScroll')?.clientHeight || 800) : 1;
+  wheelState.accum += Math.abs(e.deltaY) * unit;
+  const want = Math.min(3, Math.max(1, Math.round(wheelState.accum / WHEEL_UNIT)));
+  if (want > wheelState.steps) {
+    if (fresh) wheelState.steps = 1;
+    for (let k = wheelState.steps; k < want; k++) scrollByGroups(e.deltaY > 0 ? 1 : -1);
+    wheelState.steps = want;
+  } else if (fresh) wheelState.steps = 1;
+}
+/** 短按平滑过渡一屏，按住则进入缓慢连续滚动。 */
+function startKeyHold(dir) {
+  if (hold.dir === dir && hold.raf) return;
+  stopKeyHold();
+  hold.dir = dir; hold.start = performance.now(); hold.last = hold.start;
+  scrollByGroups(dir);
+  const loop = now => {
+    if (!hold.dir || !reader || habit().direction !== 'down') { hold.raf = 0; return; }
+    const dt = Math.min(48, now - hold.last); hold.last = now;
+    if (now - hold.start > KEY_HOLD_DELAY && !scr.raf) {
+      const s = scrollEl(); if (!s) { hold.raf = 0; return; }
+      s.scrollTop = Math.max(0, Math.min(maxScroll(), s.scrollTop + dir * KEY_HOLD_SPEED * dt / 16.7));
+      syncVisibleGroup(); scr.group = visibleGroup();
+    }
+    hold.raf = requestAnimationFrame(loop);
+  };
+  hold.raf = requestAnimationFrame(loop);
+}
+function stopKeyHold() {
+  hold.dir = 0;
+  if (hold.raf) { cancelAnimationFrame(hold.raf); hold.raf = 0; }
+  if (reader && habit().direction === 'down' && scrollEl()) { if (!scr.raf) scr.group = visibleGroup(); flushProgress(); }
 }
 /** 按当前习惯重建图片区与点击区；习惯切换时无需重开阅读器。 */
 function buildReaderStage() {
@@ -1031,15 +1164,35 @@ function buildReaderStage() {
     ? `<div class="reader-hit top" data-flip="-1"></div><div class="reader-hit bottom" data-flip="1"></div>`
     : `<div class="reader-hit left" data-flip="${h.direction === 'rtl' ? 1 : -1}"></div><div class="reader-hit right" data-flip="${h.direction === 'rtl' ? -1 : 1}"></div>`;
   const st = $('#rStage');
-  if (st) st.innerHTML = `<div class="reader-pages ${vert ? 'col' : 'row'} ${h.pages === 2 ? 'two' : 'one'}" id="rPages"></div>${hits}`;
+  if (!st) return;
+  cancelScrollAnim(); stopKeyHold();
+  st.classList.toggle('down', vert);
+  if (vert) {
+    const urls = reader.comic.pageUrls, step = h.pages, groups = [];
+    for (let g = 0; g * step < urls.length; g++) {
+      const pages = [];
+      for (let k = g * step; k < Math.min(urls.length, (g + 1) * step); k++) pages.push(k);
+      groups.push(`<div class="rgroup ${step === 2 ? 'two' : ''}" data-group="${g}">` +
+        pages.map(k => `<div class="rpage"><img src="${esc(urls[k])}" alt="" data-page="${k}" loading="${Math.abs(g - scr.group) <= 1 ? 'eager' : 'lazy'}" decoding="async"></div>`).join('') + '</div>');
+    }
+    st.innerHTML = `<div class="reader-scroll" id="rScroll"><div class="reader-pages col scroll ${step === 2 ? 'two' : 'one'}" id="rPages">${groups.join('')}</div></div>${hits}`;
+    const sc = scrollEl();
+    sc.onscroll = () => { if (!scr.driving && !hold.raf) cancelScrollAnim(); syncVisibleGroup(); };
+    st.querySelectorAll('#rPages img').forEach(im => im.addEventListener('load', scheduleTopRefresh, { once: true }));
+    setScreenHeight(); refreshTops();
+  } else {
+    st.innerHTML = `<div class="reader-pages row ${h.pages === 2 ? 'two' : 'one'}" id="rPages"></div>${hits}`;
+    scr.tops = [];
+  }
   const hint = $('#rFootHint'); if (hint) hint.textContent = habitDirHint(h.direction) + ' · Esc 退出';
 }
-let wheelLock = 0;
 async function openReader(id, page = 0) {
   stopAutoRead(); closeMenus();
   const c = await api('/api/comics/' + encodeURIComponent(id));
   if (c.lost || !c.pageUrls?.length) return toast('关联漫画已失联，无法阅读');
   reader = { comic: c, index: 0 };
+  scr.group = 0; scr.tops = []; lastProgressPage = -1; progressAt = 0;
+  wheelState.last = 0; wheelState.accum = 0; wheelState.steps = 0;
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
     <span class="rspacer"></span><span id="rCount"></span><button id="rBookmark" title="为当前页添加书签">书签</button><button id="rHabit">习惯</button><button id="rAuto" title="${esc(currentHotkey() ? '自动阅读快捷键：' + hotkeyLabel(currentHotkey()) : '可在设置里配置自动阅读快捷键')}">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
@@ -1050,18 +1203,19 @@ async function openReader(id, page = 0) {
     const hit = e.target.closest('.reader-hit'); if (hit) flip(Number(hit.dataset.flip));
   };
   $('#rStage').onwheel = e => {
-    if (habit().direction !== 'down' || $('#rStage').classList.contains('fit')) return;
-    e.preventDefault();
-    const now = Date.now(); if (now - wheelLock < 350) return; wheelLock = now;
-    flip(e.deltaY > 0 ? 1 : -1);
+    if (habit().direction !== 'down') return;
+    e.preventDefault(); onReaderWheel(e);
   };
   $('#rPage').onchange = e => show(Number(e.target.value) - 1);
   $('#rFit').onclick = () => {
-    const s = $('#rStage'); s.classList.toggle('fit'); s.scrollTop = 0;
+    const s = $('#rStage'); s.classList.toggle('fit');
+    const sc = scrollEl();
+    if (sc) { cancelScrollAnim(); stopKeyHold(); setScreenHeight(); refreshTops(); scrollToGroup(scr.group, 0); }
+    else s.scrollTop = 0;
     $('#rFit').textContent = s.classList.contains('fit') ? '适应屏幕' : '适应宽度';
   };
   buildReaderStage();
-  show(page);
+  show(page, false, true);
   applyReaderBg();
 }
 function openReaderHabitMenu(btn) {
@@ -1086,7 +1240,7 @@ async function applyComicHabit(id) {
     if (!reader || reader.comic.id !== comicId) return;
     reader.comic.habitId = r.habitId || '';
     buildReaderStage();
-    show(reader.index);
+    show(reader.index, false, true);
     openReaderHabitMenu($('#rHabit'));
     toast(id ? `本部已设为「${habit().name}」` : '已恢复默认习惯');
   } catch (e) { toast(e.message); }
@@ -1178,28 +1332,33 @@ function openBookmarkModal() {
   };
   sync();
 }
-function show(i, fromAuto = false) {
+function show(i, fromAuto = false, instant = false) {
   if (!reader) return;
+  if (habit().direction === 'down') {
+    scrollToGroup(groupStart(i) / habitStep(), instant ? 0 : undefined);
+    if (!fromAuto) interruptAutoRead();
+    return;
+  }
   const urls = reader.comic.pageUrls, h = habit(), step = h.pages;
   reader.index = groupStart(i);
   const pages = step === 1 ? [reader.index] : [reader.index, reader.index + 1].filter(k => k < urls.length);
   // 从右到左时第一页在右边，因此双页的 DOM 顺序反转
   const order = h.direction === 'rtl' && step === 2 ? [...pages].reverse() : pages;
   $('#rPages').innerHTML = order.map(k => `<img src="${esc(urls[k])}" alt="" data-page="${k}">`).join('');
-  $('#rPages').scrollTop = 0; $('#rStage').scrollTop = 0;
-  $('#rCount').textContent = pages.length > 1 ? `${pages[0] + 1}-${pages[pages.length - 1] + 1} / ${urls.length}` : `${pages[0] + 1} / ${urls.length}`;
-  $('#rTotal').textContent = `/ ${urls.length}`;
-  $('#rPage').value = reader.index + 1;
+  $('#rStage').scrollTop = 0;
+  updatePageInfo(reader.index); flushProgress();
   for (let k = reader.index + step; k < Math.min(urls.length, reader.index + step * 2); k++) { const x = new Image(); x.src = urls[k]; }
   for (let k = Math.max(0, reader.index - step); k < reader.index; k++) { const x = new Image(); x.src = urls[k]; }
-  api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page: reader.index } }).catch(() => {});
-  updateBookmarkBtn();
   if (!fromAuto) interruptAutoRead();
 }
-function flip(d) { if (reader) show(reader.index + d * habitStep()); }
+function flip(d) {
+  if (!reader) return;
+  if (habit().direction === 'down') { interruptAutoRead(); return scrollByGroups(d); }
+  show(reader.index + d * habitStep());
+}
 function closeReader() {
   if (!reader) return;
-  stopAutoRead(); closeMenus();
+  stopAutoRead(); cancelScrollAnim(); stopKeyHold(); closeMenus();
   reader = null; $('#reader').hidden = true; $('#reader').innerHTML = '';
 }
 
@@ -1423,8 +1582,13 @@ document.addEventListener('keydown', e => {
     const prev = dir === 'rtl' ? ['ArrowRight', 'PageDown']
       : dir === 'down' ? ['ArrowUp', 'PageUp', 'ArrowLeft']
         : ['ArrowLeft', 'PageUp'];
-    if (next.includes(key)) { e.preventDefault(); return flip(1); }
-    if (prev.includes(key)) { e.preventDefault(); return flip(-1); }
+    if (next.includes(key) || prev.includes(key)) {
+      e.preventDefault();
+      const d = next.includes(key) ? 1 : -1;
+      if (habit().direction === 'down') { if (!e.repeat) startKeyHold(d); }
+      else flip(d);
+      return;
+    }
     if (key === 'Home') show(0);
     else if (key === 'End') show(reader.comic.pageUrls.length - 1);
     return;
@@ -1432,6 +1596,13 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeModal(); closeMenus(); }
 });
 $('#overlay').addEventListener('click', e => { if (e.target.id === 'overlay') closeModal(); });
+document.addEventListener('keyup', e => {
+  if (hold.dir && ['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', ' ', 'ArrowLeft', 'ArrowRight'].includes(e.key)) stopKeyHold();
+});
+window.addEventListener('blur', stopKeyHold);
+window.addEventListener('resize', () => {
+  if (reader && habit().direction === 'down') { setScreenHeight(); refreshTops(); scrollToGroup(scr.group, 0); }
+});
 window.addEventListener('hashchange', () => { applyHash(); renderNav(); render(); });
 
 bootstrap().catch(e => { $('#content').innerHTML = `<div class="empty">初始化失败：${esc(e.message)}</div>`; });
