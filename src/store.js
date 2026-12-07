@@ -2,9 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { nowISO, idFrom } = require('./util');
+const { nowISO } = require('./util');
 const { parseFolderName } = require('./scanner');
-const { DEFAULT_HABIT_ID, HABIT_IDS } = require('./habits');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DATA_FILE = path.join(DATA_DIR, 'library.json');
@@ -13,14 +12,9 @@ const DEFAULT = () => ({
   version: 1,
   comics: [],
   folders: [],       // 已添加的书库根目录
-  collections: [{ id: 'default', name: '默认收藏夹', builtin: true }], // 收藏夹（default 为内置）
   shelfTags: [],     // 左栏用户自建的筛选标签
-  readerThemes: [],  // 保存的阅读背景方案
-  bookmarks: [],     // 书签：{ id, comicId, page, reason, createdAt, updatedAt }
   user: { name: '本地用户', avatar: '' },
-  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
-    readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5,
-    autoReadHotkey: 'Ctrl+Shift+KeyA', defaultHabitId: DEFAULT_HABIT_ID },
+  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8 },
   createdAt: nowISO()
 });
 
@@ -28,28 +22,7 @@ class Store {
   constructor() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.data = this.load();
-    let dirty = this.normalizeTitles();
-    if (this.normalizeCollections()) dirty = true;
-    if (dirty) this.save();
-  }
-
-  /** 收藏夹兼容：确保内置夹存在，旧收藏记录归入默认收藏夹。 */
-  normalizeCollections() {
-    let changed = false;
-    const cs = this.data.collections;
-    if (!Array.isArray(cs) || !cs.length) { this.data.collections = [{ id: 'default', name: '默认收藏夹', builtin: true }]; changed = true; }
-    if (!this.data.collections.some(c => c.id === 'default')) {
-      this.data.collections.unshift({ id: 'default', name: '默认收藏夹', builtin: true }); changed = true;
-    }
-    const ids = new Set(this.data.collections.map(c => c.id));
-    for (const c of this.data.comics) {
-      if (c.favorite && (!c.collectionId || !ids.has(c.collectionId))) {
-        c.collectionId = 'default'; changed = true;
-      } else if (!c.favorite && c.collectionId) {
-        delete c.collectionId; changed = true;
-      }
-    }
-    return changed;
+    if (this.normalizeTitles()) this.save();
   }
 
   /**
@@ -71,12 +44,7 @@ class Store {
   load() {
     try {
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-      const d = Object.assign(DEFAULT(), raw);
-      d.settings = Object.assign(DEFAULT().settings, raw.settings || {});
-      if (!HABIT_IDS.has(d.settings.defaultHabitId)) d.settings.defaultHabitId = DEFAULT_HABIT_ID;
-      if (!Array.isArray(d.readerThemes)) d.readerThemes = [];
-      if (!Array.isArray(d.bookmarks)) d.bookmarks = [];
-      return d;
+      return Object.assign(DEFAULT(), raw);
     } catch (_) {
       return DEFAULT();
     }
@@ -91,8 +59,6 @@ class Store {
   get comics() { return this.data.comics; }
   get folders() { return this.data.folders; }
   get shelfTags() { return this.data.shelfTags; }
-  get collections() { return this.data.collections; }
-  get bookmarks() { return this.data.bookmarks; }
   get settings() { return this.data.settings; }
 
   comic(id) { return this.data.comics.find(c => c.id === id); }
@@ -126,35 +92,6 @@ class Store {
       this.data.folders.push({ path: p, addedAt: nowISO() });
       this.save();
     }
-  }
-
-  collection(id) { return this.data.collections.find(c => c.id === id); }
-  addCollection(name) {
-    const n = String(name || '').trim();
-    if (!n) throw new Error('收藏夹名称不能为空');
-    if (this.data.collections.some(c => c.name.toLowerCase() === n.toLowerCase())) throw new Error('已存在同名收藏夹');
-    const c = { id: idFrom('collection:' + n + ':' + nowISO() + Math.random()), name: n, createdAt: nowISO() };
-    this.data.collections.push(c);
-    this.save();
-    return c;
-  }
-  renameCollection(id, name) {
-    const c = this.collection(id);
-    if (!c || c.builtin) throw new Error('该收藏夹不能重命名');
-    const n = String(name || '').trim();
-    if (!n) throw new Error('收藏夹名称不能为空');
-    if (this.data.collections.some(x => x.id !== id && x.name.toLowerCase() === n.toLowerCase())) throw new Error('已存在同名收藏夹');
-    c.name = n; this.save(); return c;
-  }
-  /** 删除自建收藏夹：其中的收藏作品移回默认收藏夹。 */
-  removeCollection(id) {
-    const c = this.collection(id);
-    if (!c || c.builtin) throw new Error('默认收藏夹不能删除');
-    let movedBack = 0;
-    for (const x of this.data.comics) if (x.favorite && x.collectionId === id) { x.collectionId = 'default'; movedBack++; }
-    this.data.collections = this.data.collections.filter(x => x.id !== id);
-    this.save();
-    return movedBack;
   }
 
   addShelfTag(tag) {
