@@ -6,7 +6,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo MangaShelf browser mode: http://127.0.0.1:17820
+echo ChasteStorage browser mode: http://127.0.0.1:17820
 echo Close this window to stop the service.
 start "" http://127.0.0.1:17820
 node server.js
