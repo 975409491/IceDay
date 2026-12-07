@@ -53,6 +53,22 @@ class Store {
     return this.comic(comic.id);
   }
 
+  removeComic(id) {
+    const before = this.data.comics.length;
+    this.data.comics = this.data.comics.filter(c => c.id !== id);
+    if (this.data.comics.length !== before) this.save();
+    return before - this.data.comics.length;
+  }
+
+  removeComics(ids) {
+    const set = new Set(ids.map(String));
+    const before = this.data.comics.length;
+    this.data.comics = this.data.comics.filter(c => !set.has(c.id));
+    const removed = before - this.data.comics.length;
+    if (removed) this.save();
+    return removed;
+  }
+
   addFolder(p) {
     if (!this.data.folders.some(f => f.path.toLowerCase() === p.toLowerCase())) {
       this.data.folders.push({ path: p, addedAt: nowISO() });
