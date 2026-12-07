@@ -286,7 +286,17 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .reader-pages.col{flex-direction:column}
 .reader-pages img{max-width:100%;max-height:100%;object-fit:contain;box-shadow:0 0 24px rgba(0,0,0,.5);flex-shrink:0}
 .reader-pages.row.two img{max-width:calc(50% - 4px)}
-.reader-pages.col.two img{max-height:calc(50% - 4px)}
+.reader-pages.col.two:not(.scroll) img{max-height:calc(50% - 4px)}
+/* 向下阅读：整部漫画串成纵向胶片，滚动时平滑过渡 */
+.reader-scroll{height:100%;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#555 transparent}
+.reader-scroll::-webkit-scrollbar{width:8px}
+.reader-scroll::-webkit-scrollbar-thumb{background:#555;border-radius:4px}
+.reader-pages.scroll{height:auto;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:12px}
+.rgroup{height:var(--screen-h,100vh);flex-shrink:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-height:0}
+.rgroup .rpage{flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center}
+.rgroup.two .rpage{flex:none;height:calc(50% - 4px)}
+.reader-stage.down.fit .rgroup{height:auto}
+.reader-stage.down.fit .rpage,.reader-stage.down.fit .rgroup.two .rpage{height:auto;flex:none;min-height:0}
 .reader-stage.fit{overflow:auto}
 .reader-stage.fit .reader-pages{height:auto;align-items:flex-start}
 .reader-stage.fit .reader-pages img{width:100%;height:auto;max-height:none}
