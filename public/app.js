@@ -1,4 +1,4 @@
-/* ChasteStorage v0.29 — 原生前端 */
+/* ChasteStorage v0.30 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -254,8 +254,9 @@ async function render() {
 
 function card(c, subText, subTitle) {
   const sub = subText === undefined ? (c.tags?.[0] || '') : subText;
-  const sel = state.selectMode && !c.lost && (state.selectKind !== 'move' || c.favorite);
-  const attrs = c.lost ? '' : (sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`);
+  // 删除模式连失联作品（本地文件夹已不存在）也能选中，直接移除记录；移动模式只允许非失联的收藏作品
+  const sel = state.selectMode && (state.selectKind === 'delete' || (c.favorite && !c.lost));
+  const attrs = sel ? `data-sel="${c.id}"` : (c.lost ? '' : `data-read="${c.id}"`);
   const cover = c.lost ? '<div class="lost-cover"><span>关联漫画已失联</span></div>'
     : (c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>');
   const controls = sel ? `<span class="select-dot ${state.selected.has(c.id) ? 'on' : ''}"></span>`
@@ -546,15 +547,19 @@ function namesOf(ids) {
 /** 统一决策弹窗：返回 'unfavorite' | 'recycle' | null */
 function askRemove(ids) {
   return new Promise(resolve => {
-    const favs = ids.filter(id => knownComic(id)?.favorite);
-    const others = ids.filter(id => !knownComic(id)?.favorite);
+    const isLost = id => !!knownComic(id)?.lost;
+    const favs = ids.filter(id => !isLost(id) && knownComic(id)?.favorite);
+    const others = ids.filter(id => !isLost(id) && !knownComic(id)?.favorite);
+    const lost = ids.filter(isLost);
     let body = `<div class="rm-list">`;
     if (favs.length) body += `<div><b>收藏作品 ${favs.length} 部</b>：${namesOf(favs)}<br><span class="hint" style="margin:0">可选「仅取消收藏」，本地文件夹与全部数据不变</span></div>`;
     if (others.length) body += `<div><b>其他作品 ${others.length} 部</b>：${namesOf(others)}<br><span class="hint" style="margin:0">一律移入回收站，保留评分书评并标记「关联漫画已失联」</span></div>`;
-    body += `</div><div class="hint">移入回收站会把漫画文件夹移到 <b>delete/</b>，评分、书评、标签与阅读记录都会保留；作品本身不再可阅读。${RECYCLE_HINT}</div>`;
+    if (lost.length) body += `<div><b>失联作品 ${lost.length} 部</b>：${namesOf(lost)}<br><span class="hint" style="margin:0">本地文件夹已不存在（书库缺失），将直接移除记录，不进回收站</span></div>`;
+    body += `</div><div class="hint">移入回收站会把漫画文件夹移到 <b>delete/</b>，评分、书评、标签与阅读记录都会保留；作品本身不再可阅读。失联作品只移除软件内的记录，不碰磁盘。${RECYCLE_HINT}</div>`;
+    const okLabel = favs.length ? '全部移入回收站' : (others.length ? `移入回收站 (${others.length})` : `移除记录 (${lost.length})`);
     const foot = `<span class="spacer"></span><button class="btn" id="delCancel">取消</button>` +
       (favs.length ? `<button class="btn primary" id="delUnfav">仅取消收藏</button>` : '') +
-      `<button class="btn danger-solid" id="delRecycle">${favs.length ? '全部移入回收站' : `移入回收站 (${others.length})`}</button>`;
+      `<button class="btn danger-solid" id="delRecycle">${okLabel}</button>`;
     modal('删除作品', body, foot);
     const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
     pendingConfirm = () => done(null);
@@ -565,28 +570,34 @@ function askRemove(ids) {
   });
 }
 async function applyRemove(ids, action) {
-  const favs = ids.filter(id => knownComic(id)?.favorite);
-  const others = ids.filter(id => !knownComic(id)?.favorite);
-  const toRecycle = action === 'recycle' ? ids : others;
+  const isLost = id => !!knownComic(id)?.lost;
+  const lost = ids.filter(isLost);
+  const favs = ids.filter(id => !isLost(id) && knownComic(id)?.favorite);
+  const others = ids.filter(id => !isLost(id) && !knownComic(id)?.favorite);
+  // 失联作品（文件夹已不存在）不走回收站，直接移除记录
+  const toRecycle = action === 'recycle' ? ids.filter(id => !isLost(id)) : (action === 'unfavorite' ? others : []);
   const toUnfav = action === 'unfavorite' ? favs : [];
-  let unfavorited = 0, moved = 0, failed = [];
+  let unfavorited = 0, moved = 0, purged = 0, failed = [];
   if (toUnfav.length) unfavorited = (await api('/api/comics/unfavorite', { method: 'POST', body: { ids: toUnfav } })).unfavorited;
   if (toRecycle.length) {
     const r = await api('/api/comics/recycle', { method: 'POST', body: { ids: toRecycle } });
     moved = r.moved; failed = r.failed || [];
+    purged += (r.dropped || []).length; // 后端发现文件夹已不存在，直接移除了记录
   }
+  if (lost.length) purged += (await api('/api/comics/purge-lost', { method: 'POST', body: { ids: lost } })).removed;
   closeReader();
   await bootstrap();
-  if (moved || unfavorited || failed.length) {
+  if (moved || unfavorited || purged || failed.length) {
     const parts = [];
     if (unfavorited) parts.push(`已取消收藏 <b>${unfavorited}</b> 部`);
     if (moved) parts.push(`已移入回收站 <b>${moved}</b> 部，评分与书评保留`);
+    if (purged) parts.push(`已移除失联记录 <b>${purged}</b> 部（本地文件夹已不存在，未改动磁盘）`);
     if (failed.length) parts.push(`<span style="color:#d9534f">${failed.length} 部失败：${esc(failed.map(f => f.title + '(' + f.error + ')').join('；'))}</span>`);
     modal('操作完成', `<div class="hint" style="margin:0 0 8px;font-size:13px">${parts.join('<br>')}</div>` +
       (moved ? `<div class="hint">${RECYCLE_HINT}<br>在回收站点「还原」即可自动放回原书库并恢复阅读。</div>` : ''),
       `<span class="spacer"></span><button class="btn primary" data-close>知道了</button>`, true);
   }
-  return { unfavorited, moved };
+  return { unfavorited, moved, purged };
 }
 async function deleteComic(id) {
   try {
@@ -663,6 +674,29 @@ async function deleteSelected() {
     await render();
   } catch (e) { toast(e.message); }
 }
+/** 书库文件夹已从磁盘消失时，刷新后可一键移除这些书库及记录（不碰磁盘）。 */
+function askRemoveMissingFolders(missing) {
+  return new Promise(resolve => {
+    const body = `<div class="rm-list"><div><b>检测到 ${missing.length} 个书库缺失</b>：本地文件夹已不存在，软件内的记录无法继续阅读。</div>
+      <div>${missing.map(f => `<div class="missing-folder">${esc(f.path)} <span>${f.count} 部记录</span></div>`).join('')}</div></div>
+      <div class="hint">移除只清理软件内的书库与作品记录，不会删除磁盘文件；如果文件夹只是被移动，请先「添加」重新指向新位置。</div>`;
+    modal('书库缺失', body, `<span class="spacer"></span><button class="btn" id="mfLater">稍后处理</button><button class="btn danger-solid" id="mfRemove">移除缺失书库</button>`, true);
+    const done = async v => {
+      pendingConfirm = null; closeModal();
+      if (v) {
+        const r = await api('/api/library/remove-missing', { method: 'POST' });
+        await bootstrap(); await render();
+        toast(`已移除 ${r.folders.length} 个缺失书库、${r.removed} 部记录`);
+      }
+      resolve(v);
+    };
+    pendingConfirm = () => done(false);
+    $('#mfLater').onclick = () => done(false);
+    $('#mfRemove').onclick = () => done(true);
+    document.querySelector('.modal-close').onclick = () => done(false);
+  });
+}
+
 /* ---------------- 回收站视图：还原 / 彻底删除 / 清空 ---------------- */
 function askConfirm(title, body, okLabel) {
   return new Promise(resolve => {
@@ -1042,10 +1076,10 @@ function viewSettings() {
   <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
   <div class="form-row"><label>&nbsp;</label><button class="btn primary small" id="saveSettings">保存设置</button></div>
   <div class="detail-sep"></div><div class="section"><h2>已添加的书库</h2>
-  ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
-    <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
+  ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}${f.exists ? '' : ' <span class="missing-tag">书库缺失</span>'}</div>
+    <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))} · ${f.count} 部${f.exists ? '' : ' · 点顶栏「刷新」可移除'}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.29 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.30 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -1617,7 +1651,12 @@ document.addEventListener('click', async e => {
   if (btn.id === 'delComic') return deleteComic(state.detail.id, state.detail.title);
   if (btn.id === 'addBtn') return openAddMenu();
   if (btn.id === 'avatarBtn') return go('profile');
-  if (btn.id === 'refreshBtn') { state.randomRefresh = true; return bootstrap(); }
+  if (btn.id === 'refreshBtn') {
+    state.randomRefresh = true; await bootstrap();
+    const missing = (state.boot?.folders || []).filter(f => !f.exists);
+    if (missing.length) return askRemoveMissingFolders(missing);
+    return render();
+  }
   if (btn.id === 'sortBtn') return openSortMenu();
   if (btn.id === 'reroll') { state.randomPoolIds = (await api('/api/comics?sort=random')).items.filter(c => !c.lost).slice(0, 12).map(c => c.id); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
