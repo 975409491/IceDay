@@ -114,7 +114,7 @@ async function handle(req, res, u) {
 
   if (p === '/api/bootstrap' && method === 'GET') {
     return sendJson(res, 200, {
-      folders: store.folders.map(f => ({ ...f, name: path.basename(f.path), count: store.comics.filter(c => inFolder(c, f.path)).length })),
+      folders: store.folders.map(f => ({ ...f, name: path.basename(f.path), exists: fs.existsSync(f.path), count: store.comics.filter(c => inFolder(c, f.path)).length })),
       collections: collectionsPayload(),
       shelfTags: store.shelfTags, facets: store.facets(),
       user: store.data.user, settings: store.settings, readerThemes: store.data.readerThemes,
@@ -124,6 +124,7 @@ async function handle(req, res, u) {
         pages: store.comics.reduce((s, c) => s + c.pageCount, 0),
         favorites: store.comics.filter(c => c.favorite).length,
         lost: store.comics.filter(c => c.lost).length,
+        missingFolders: store.folders.filter(f => !fs.existsSync(f.path)).length,
         recycleCount: listRecycle().count,
         bookmarks: store.bookmarks.length,
         deleteDir: DELETE_DIR,
@@ -462,6 +463,26 @@ async function handle(req, res, u) {
     store.data.folders = store.folders.filter(f => f.path.toLowerCase() !== root.toLowerCase());
     store.save();
     return sendJson(res, 200, { removed: before - store.comics.length });
+  }
+
+  /** 书库文件夹已从磁盘消失时，允许一键移除这些书库及其记录（不碰磁盘）。 */
+  if (p === '/api/library/remove-missing' && method === 'POST') {
+    const missing = store.folders.filter(f => !fs.existsSync(f.path));
+    if (!missing.length) return sendJson(res, 200, { removed: 0, folders: [] });
+    const paths = missing.map(f => f.path.toLowerCase());
+    const before = store.comics.length;
+    store.data.comics = store.comics.filter(c => !paths.some(r => (c.folderRoot || '').toLowerCase().startsWith(r)));
+    store.data.folders = store.folders.filter(f => !paths.includes(f.path.toLowerCase()));
+    store.save();
+    return sendJson(res, 200, { removed: before - store.comics.length, folders: missing.map(f => f.path) });
+  }
+
+  /** 失联作品（本地文件夹已不存在）直接移除记录，不尝试移入回收站。 */
+  if (p === '/api/comics/purge-lost' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    const set = new Set(ids);
+    const targets = store.comics.filter(c => set.has(c.id) && c.lost).map(c => c.id);
+    return sendJson(res, 200, { removed: store.removeComics(targets) });
   }
 
   if (p === '/api/collections' && method === 'POST') {
