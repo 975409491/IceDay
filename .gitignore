@@ -1,8 +1,10 @@
 node_modules/
 data/*.json
 data/*.json.bak
+data/*.txt
 data/thumbs/
 duplicates/
+failed/
 *.log
 .DS_Store
 Thumbs.db
