@@ -28,8 +28,18 @@ class Store {
   constructor() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.data = this.load();
+    // 高频写盘节流：翻页进度等只在内存改，攒一批后再落盘，避免每次同步序列化整个库。
+    this._saveTimer = null;
+    this._dirty = false;
+    // 派生数据缓存：bootstrap/facets 等只在数据变更后重算一次。
+    this._rev = 0;
+    this._facetsCache = null;
+    this._facetsRev = -1;
+    this._statsCache = null;
+    this._statsRev = -1;
     let dirty = this.normalizeTitles();
     if (this.normalizeCollections()) dirty = true;
+    if (this.normalizeLocalTags()) dirty = true;
     if (dirty) this.save();
   }
 
@@ -68,6 +78,17 @@ class Store {
     return changed;
   }
 
+  /** 旧版本把文件夹名括号内容当标签；清掉本地来源的这类伪标签，手工/在线来源不动。 */
+  normalizeLocalTags() {
+    let changed = false;
+    for (const c of this.data.comics || []) {
+      if ((!c.metaSource || c.metaSource === 'local') && Array.isArray(c.tags) && c.tags.length) {
+        c.tags = []; changed = true;
+      }
+    }
+    return changed;
+  }
+
   load() {
     try {
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
@@ -82,11 +103,33 @@ class Store {
     }
   }
 
+  /** 立即落盘（唯一真正写磁盘的入口），并推进数据版本号使派生缓存失效。 */
   save() {
+    if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    this._dirty = false;
+    this._rev++;
     const tmp = DATA_FILE + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
     fs.renameSync(tmp, DATA_FILE);
   }
+
+  /**
+   * 延迟合并写盘：只标记脏数据，delay 毫秒内的多次调用合并为一次 save。
+   * 用于阅读进度这类高频、可容忍秒级延迟的写入；关键数据仍走 save() 立即落盘。
+   */
+  saveSoon(delay = 1200) {
+    this._dirty = true;
+    if (this._saveTimer) return;
+    this._saveTimer = setTimeout(() => { this._saveTimer = null; if (this._dirty) this.save(); }, delay);
+    if (this._saveTimer.unref) this._saveTimer.unref();
+  }
+
+  /** 有未落盘改动时立即写入（退出/关闭阅读器前调用，保证进度不丢）。 */
+  flushSave() {
+    if (this._dirty || this._saveTimer) this.save();
+  }
+
+  get revision() { return this._rev; }
 
   get comics() { return this.data.comics; }
   get folders() { return this.data.folders; }
@@ -126,6 +169,24 @@ class Store {
       this.data.folders.push({ path: p, addedAt: nowISO() });
       this.save();
     }
+  }
+
+  /**
+   * 按前端给出的完整路径顺序重排书库（左侧导航拖拽排序用）。
+   * 必须是「当前书库集合的完整排列」：数量一致、无重复、不缺项，否则拒绝，
+   * 避免前端漏传导致书库被误删。顺序即 data.folders 数组顺序。
+   */
+  reorderFolders(paths) {
+    const norm = p => String(p || '').toLowerCase();
+    const cur = this.data.folders;
+    const wanted = (paths || []).map(norm);
+    const current = cur.map(f => norm(f.path));
+    if (wanted.length !== current.length || new Set(wanted).size !== current.length) return false;
+    if (current.some(p => !wanted.includes(p))) return false;
+    const byPath = new Map(cur.map(f => [norm(f.path), f]));
+    this.data.folders = wanted.map(p => byPath.get(p));
+    this.save();
+    return true;
   }
 
   collection(id) { return this.data.collections.find(c => c.id === id); }
@@ -169,18 +230,46 @@ class Store {
     this.save();
   }
 
-  /** All distinct tags & authors collected from comic metadata. */
+  /** All distinct tags & authors collected from comic metadata（按版本号缓存，数据不变则直接复用）。 */
   facets() {
+    if (this._facetsCache && this._facetsRev === this._rev) return this._facetsCache;
     const tags = new Map();
     const authors = new Map();
     for (const c of this.data.comics) {
+      if (c.lost) continue; // 失联作品已从磁盘消失，不计入标签/作者统计
       for (const t of c.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
       for (const a of c.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
     }
-    return {
+    this._facetsCache = {
       tags: [...tags.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
       authors: [...authors.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
     };
+    this._facetsRev = this._rev;
+    return this._facetsCache;
+  }
+
+  /** 统计聚合：多次 reduce/filter 合并为一次遍历，按版本号缓存。recycleCount 由调用层实时覆盖。 */
+  stats(deleteDir) {
+    if (this._statsCache && this._statsRev === this._rev) return this._statsCache;
+    let comics = 0, pages = 0, favorites = 0, lost = 0, reviews = 0, rated = 0;
+    for (const c of this.data.comics) {
+      // 失联作品已从磁盘消失且默认隐藏：只单独计入 lost，绝不进入作品数/页数/收藏/评分等统计。
+      // 有 recycledPath 的是真回收站条目，不算失联（回收站数量由 listRecycle 单独提供）。
+      if (c.lost) { if (!c.recycledPath) lost++; continue; }
+      comics++;
+      pages += c.pageCount || 0;
+      if (c.favorite) favorites++;
+      if (c.rating > 0) rated++;
+      reviews += (c.reviews || []).length;
+    }
+    let missingFolders = 0;
+    for (const f of this.data.folders) if (!fs.existsSync(f.path)) missingFolders++;
+    this._statsCache = {
+      comics, pages, favorites, lost, missingFolders,
+      bookmarks: this.data.bookmarks.length, deleteDir, reviews, rated
+    };
+    this._statsRev = this._rev;
+    return this._statsCache;
   }
 }
 
