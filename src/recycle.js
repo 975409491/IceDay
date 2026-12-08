@@ -7,10 +7,16 @@
 const fs = require('fs');
 const path = require('path');
 const store = require('./store');
-const { nowISO, naturalCompare } = require('./util');
+const { nowISO, naturalCompare, isAppDir, isUnder } = require('./util');
 const { collectPages } = require('./scanner');
 
+const APP_ROOT = path.join(__dirname, '..');
 const DELETE_DIR = path.join(__dirname, '..', 'delete');
+const DUP_DIR = path.join(APP_ROOT, 'duplicates');
+/** 程序目录绝不能被移动/删除；回收站与检视库里的漫画除外。 */
+function isReservedAppPath(p) {
+  return isAppDir(p) && !isUnder(p, DELETE_DIR) && !isUnder(p, DUP_DIR);
+}
 
 function underRoot(src, root) {
   return src.toLowerCase().startsWith(root.toLowerCase() + path.sep);
@@ -65,6 +71,7 @@ function recycleIds(ids) {
         toDrop.push(c.id); dropped.push(c.title);
         continue;
       }
+      if (isReservedAppPath(src)) throw new Error('这是软件程序目录，不能删除');
       if (!roots.some(r => underRoot(src, r))) throw new Error('路径不在已添加的书库内');
       if (underRoot(src, DELETE_DIR)) throw new Error('已在回收站中');
       const dest = uniqueDest(path.join(DELETE_DIR, path.basename(src)));
@@ -91,11 +98,13 @@ function orphanName(id) {
   try { return decodeURIComponent(id.slice(ORPHAN.length)); } catch (_) { return ''; }
 }
 
-/** 回收站条目：失联记录 + delete/ 中没有对应记录的孤儿文件夹。 */
+/** 回收站条目：真正移入 delete/ 的记录 + delete/ 中没有对应记录的孤儿文件夹。
+ *  仅因文件夹从书库消失而产生的 lost 记录不是回收站内容（磁盘上没有文件、也无法还原），
+ *  由设置页「失联作品」单独处理，避免空书库被算成回收站里有作品。 */
 function listRecycle() {
   fs.mkdirSync(DELETE_DIR, { recursive: true });
   const items = [], claimed = new Set();
-  for (const c of store.comics.filter(x => x.lost)) {
+  for (const c of store.comics.filter(x => x.lost && x.recycledPath)) {
     const dest = c.recycledPath || '';
     const folderExists = !!(dest && inDeleteDir(dest) && fs.existsSync(dest));
     if (folderExists) claimed.add(path.basename(dest).toLowerCase());
