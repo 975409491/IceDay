@@ -13,9 +13,10 @@ const { collectPages } = require('./scanner');
 const APP_ROOT = path.join(__dirname, '..');
 const DELETE_DIR = path.join(__dirname, '..', 'delete');
 const DUP_DIR = path.join(APP_ROOT, 'duplicates');
-/** 程序目录绝不能被移动/删除；回收站与检视库里的漫画除外。 */
+const FAILED_DIR = path.join(APP_ROOT, 'failed');
+/** 程序目录绝不能被移动/删除；回收站、检视库、失败库里的漫画除外。 */
 function isReservedAppPath(p) {
-  return isAppDir(p) && !isUnder(p, DELETE_DIR) && !isUnder(p, DUP_DIR);
+  return isAppDir(p) && !isUnder(p, DELETE_DIR) && !isUnder(p, DUP_DIR) && !isUnder(p, FAILED_DIR);
 }
 
 function underRoot(src, root) {
