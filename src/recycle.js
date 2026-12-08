@@ -47,12 +47,13 @@ function moveFolder(src, dest) {
   }
 }
 
-/** 把指定 id 的作品移入回收站。返回 { recycled, failed, deleteDir }。 */
+/** 把指定 id 的作品移入回收站。返回 { recycled, dropped, failed, deleteDir }。
+ *  本地文件夹已不存在（书库缺失）时不报错，直接移除软件内记录。 */
 function recycleIds(ids) {
   fs.mkdirSync(DELETE_DIR, { recursive: true });
   const roots = store.folders.map(f => f.path);
-  const recycled = [], failed = [];
-  const changed = [];
+  const recycled = [], dropped = [], failed = [];
+  const changed = [], toDrop = [];
   for (const id of ids) {
     const c = store.comic(String(id));
     if (!c) { failed.push({ id, title: '', error: '记录不存在' }); continue; }
@@ -60,7 +61,9 @@ function recycleIds(ids) {
     const src = c.path;
     try {
       if (!src || !fs.existsSync(src) || !fs.statSync(src).isDirectory()) {
-        throw new Error('漫画文件夹已不存在');
+        // 文件夹已不存在：没有可移动的内容，直接移除记录（磁盘本就没有文件）
+        toDrop.push(c.id); dropped.push(c.title);
+        continue;
       }
       if (!roots.some(r => underRoot(src, r))) throw new Error('路径不在已添加的书库内');
       if (underRoot(src, DELETE_DIR)) throw new Error('已在回收站中');
@@ -78,7 +81,8 @@ function recycleIds(ids) {
     }
   }
   if (changed.length) store.save();
-  return { recycled, failed, deleteDir: DELETE_DIR, moved: changed.length };
+  if (toDrop.length) store.removeComics(toDrop);
+  return { recycled, dropped, failed, deleteDir: DELETE_DIR, moved: changed.length, removed: toDrop.length };
 }
 
 const ORPHAN = 'orphan:';
