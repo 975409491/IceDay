@@ -4,10 +4,11 @@ const fs = require('fs');
 const path = require('path');
 const store = require('./store');
 const { scanRoot, browseFolders, collectPages, parseFolderName } = require('./scanner');
-const { comicFromEntry, applyMetadata, enrich, fetchOnline, parse18ComicHtml, parseMetadataHtml } = require('./metadata');
+const { comicFromEntry, applyMetadata, enrich, fetchOnline, parse18ComicHtml, parseMetadataHtml, isSiteName } = require('./metadata');
 const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, naturalCompare, APP_ROOT, isAppDir, isUnder } = require('./util');
 const { recycleIds, listRecycle, restoreIds, purgeIds, DELETE_DIR } = require('./recycle');
-const { sameWork, findDuplicates, moveDuplicates, listDuplicates, restoreDuplicates, deleteDuplicates, ensureFolder, adoptOrphans, compareDuplicate, healDuplicates, duplicateStatus, DUPLICATES_DIR } = require('./duplicates');
+const { sameWork, findDuplicates, moveDuplicates, listDuplicates, restoreDuplicates, deleteDuplicates, replaceKeeper, ensureFolder, adoptOrphans, compareDuplicate, healDuplicates, duplicateStatus, DUPLICATES_DIR } = require('./duplicates');
+const { FAILED_DIR, LIST_FILE: FAILED_LIST_FILE, inFailedDir, ensureFolder: ensureFailedFolder, writeFailureList, markFailed, restoreFailed, listFailed, failedStatus } = require('./failed');
 const { HABITS, HABIT_IDS } = require('./habits');
 const { recommend } = require('./recommend');
 const { thumbUrl, thumbPath, queueThumbs, makeThumb } = require('./thumbs');
@@ -18,7 +19,7 @@ const DEL_DIR = path.join(APP_ROOT, 'delete');
 
 /** 软件安装目录内的程序/缓存目录绝不是漫画；duplicates/ 与 delete/ 里才是真作品。 */
 function isReservedAppPath(p) {
-  return isAppDir(p) && !isUnder(p, DUP_DIR) && !isUnder(p, DEL_DIR);
+  return isAppDir(p) && !isUnder(p, DUP_DIR) && !isUnder(p, DEL_DIR) && !isUnder(p, FAILED_DIR);
 }
 
 /**
@@ -28,7 +29,7 @@ function isReservedAppPath(p) {
  */
 function sanitizeAppRoot() {
   let changed = false;
-  const badFolders = store.folders.filter(f => !f.isDuplicates && isReservedAppPath(f.path));
+  const badFolders = store.folders.filter(f => !f.isDuplicates && !f.isFailed && isReservedAppPath(f.path));
   if (badFolders.length) {
     store.data.folders = store.folders.filter(f => !badFolders.includes(f));
     changed = true;
@@ -36,7 +37,7 @@ function sanitizeAppRoot() {
   // 位于软件目录内的记录只可能是误判（程序目录被当漫画）；检视库真作品与
   // 回收站失联记录保留。注意 path 恰好等于 duplicates/ 的那条也要清掉。
   const badComics = store.comics.filter(c => {
-    if (c.inDuplicates || c.lost) return false;
+    if (c.inDuplicates || c.inFailed || c.lost) return false;
     const p = c.path || c.folderRoot || '';
     return isAppDir(p) && !isUnder(p, DEL_DIR);
   });
@@ -61,7 +62,7 @@ function sanitizeAppRoot() {
 }
 
 // 启动时先自愈，再确保检视库已注册为书库，并认领 duplicates/ 里尚无记录的旧文件夹。
-try { sanitizeAppRoot(); ensureFolder(); adoptOrphans(); } catch (e) { console.error('检视库初始化失败', e.message); }
+try { sanitizeAppRoot(); ensureFolder(); ensureFailedFolder(); adoptOrphans(); } catch (e) { console.error('检视库初始化失败', e.message); }
 
 // 进程退出前把节流中的进度写入磁盘，避免丢失最近的阅读位置。
 process.on('exit', () => { try { store.flushSave(); } catch (_) {} });
@@ -82,7 +83,8 @@ function bootstrapPayload() {
       payload: {
         folders: store.folders.map(f => ({
           ...f,
-          name: f.isDuplicates ? (f.name || '重复检视库') : path.basename(f.path),
+          name: f.name || path.basename(f.path),
+          level: f.level || 2,
           count: store.comics.filter(c => !c.lost && inFolder(c, f.path)).length
         })),
         collections: collectionsPayload(),
@@ -101,26 +103,36 @@ function bootstrapPayload() {
     ...p,
     folders: p.folders.map(f => ({ ...f, exists: fs.existsSync(f.path) })),
     stats: { ...store.stats(DELETE_DIR), recycleCount: listRecycle().count,
+      failedCount: store.comics.filter(c => c.inFailed).length,
       missingFolders: p.folders.filter(f => !fs.existsSync(f.path)).length }
   };
 }
 
 /** 批量抓取：只处理有禁漫号、且尚未从禁漫天堂抓取过的作品。 */
-const batchFetch = { running: false, total: 0, done: 0, updated: 0, failed: 0, errors: [], startedAt: '' };
+const batchFetch = { running: false, total: 0, done: 0, updated: 0, failed: 0, markedFailed: 0, errors: [], startedAt: '', aborted: '', canceled: false, cancelRequested: false };
 function batchPending() {
-  // 失联作品的文件夹已不存在，不必再为它发起网络抓取。
-  return store.comics.filter(c => !c.lost && c.code && !c.metaFetchedAt && c.metaSource !== 'online');
+  // 失联作品的文件夹已不存在；已归到失败栏的等用户处理完再说，不必重复抓。
+  return store.comics.filter(c => !c.lost && !c.inFailed && c.code && !c.metaFetchedAt && c.metaSource !== 'online');
 }
 function batchStatus() {
   return {
     running: batchFetch.running, total: batchFetch.total, done: batchFetch.done,
     updated: batchFetch.updated, failed: batchFetch.failed,
+    markedFailed: batchFetch.markedFailed,
     errors: batchFetch.errors.slice(-5), startedAt: batchFetch.startedAt,
-    pending: batchPending().length
+    aborted: batchFetch.aborted || '', canceled: batchFetch.canceled,
+    pending: batchPending().length, listFile: FAILED_LIST_FILE
   };
 }
 async function runBatchFetch(targets) {
   for (const c of targets) {
+    // 每部之间检查一次取消请求：不打断正在进行的单个请求，但不会再抓下一部。
+    if (batchFetch.cancelRequested) {
+      batchFetch.canceled = true;
+      batchFetch.aborted = '已手动取消';
+      batchFetch.running = false;
+      return;
+    }
     try {
       const remote = await fetchOnline(c.code, store.settings, { strict: true, force: true });
       if (!remote) throw new Error('未解析到作品信息');
@@ -131,7 +143,20 @@ async function runBatchFetch(targets) {
       batchFetch.updated++;
     } catch (e) {
       batchFetch.failed++;
-      batchFetch.errors.push({ title: c.title || c.folderName, code: c.code, error: e.message || '抓取失败' });
+      const err = e.message || '抓取失败';
+      batchFetch.errors.push({ id: c.id, title: c.title || c.folderName, code: c.code, error: err });
+      // 失败件只打标记归到左栏「抓取失败库」，文件夹留在原书库；名单同步重写。
+      try {
+        const r = markFailed([c.id], err);
+        batchFetch.markedFailed += r.marked.length;
+      } catch (markErr) { console.error('归类失败件失败', markErr.message); }
+      // 站点整体不可达时立即中止整批：逐部重试只会拖死客户端，未完成作品仍留在待抓取列表。
+      // 用 fetchOnline 的显式标记判断，别靠错误消息文本（提示里含「更换站点地址」会误伤单部找不到）。
+      if (e.siteFailure || /HTTP 403|请求超时|被拦截|站点暂不可达/i.test(err)) {
+        batchFetch.aborted = err;
+        batchFetch.running = false;
+        return;
+      }
     }
     batchFetch.done++;
     store.save(); // 每部都落盘，中途退出也不丢已抓到的元数据
@@ -141,7 +166,7 @@ async function runBatchFetch(targets) {
 
 /** 禁漫天堂页面用专用选择器，其他页面走通用解析。 */
 function parseMetadataAny(html, code) {
-  return /album_photo_cover|data-type\s*=\s*["']tags["']/i.test(html || '')
+  return /album_photo_cover|data-type\s*=\s*["'](?:tags?|author|actor)["']|id=["'](?:book-name|intro-block)["']/i.test(html || '')
     ? parse18ComicHtml(html, code) : parseMetadataHtml(html, code);
 }
 
@@ -166,6 +191,53 @@ function inFolder(c, root) {
   const p = (c.folderRoot || path.dirname(c.path || '') || '').toLowerCase();
   const r = root.toLowerCase();
   return p === r || p.startsWith(r + path.sep) || (c.path || '').toLowerCase().startsWith(r + path.sep);
+}
+
+/* ---------------- 书库导航：层级 / 显示名 / 属性 / 位置 ---------------- */
+function folderEntry(p) {
+  const key = String(p || '').toLowerCase();
+  return store.folders.find(f => f.path.toLowerCase() === key) || null;
+}
+
+/** 迭代统计文件夹占用空间（不跟随符号链接，文件过多时提前返回并标注）。 */
+function folderStats(root) {
+  const out = { bytes: 0, files: 0, dirs: 0, truncated: false, error: '' };
+  const stack = [root];
+  let scanned = 0;
+  while (stack.length) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+    catch (e) { out.error = out.error || e.message; continue; }
+    for (const en of entries) {
+      if (++scanned > 300000) { out.truncated = true; return out; }
+      const fp = path.join(dir, en.name);
+      if (en.isSymbolicLink()) continue;
+      if (en.isDirectory()) {
+        out.dirs++;
+        stack.push(fp);
+      } else if (en.isFile()) {
+        out.files++;
+        try { out.bytes += fs.statSync(fp).size; } catch (_) { /* 权限问题跳过 */ }
+      }
+    }
+  }
+  return out;
+}
+
+function moveFolderOnDisk(src, dest) {
+  try { fs.renameSync(src, dest); }
+  catch (e) {
+    if (!['EXDEV', 'EPERM', 'EACCES'].includes(e.code)) throw e;
+    fs.cpSync(src, dest, { recursive: true });
+    fs.rmSync(src, { recursive: true, force: true });
+  }
+}
+
+function uniqueFolderDest(base) {
+  let dest = base, i = 2;
+  while (fs.existsSync(dest)) { dest = base + ' (' + i + ')'; i++; }
+  return dest;
 }
 
 function publicComic(c, withPages = false) {
@@ -398,7 +470,8 @@ async function handle(req, res, u) {
     const all = store.comics.filter(c => !c.lost);
     const take = Math.max(2, Math.min(12, Number(store.settings.perRow) || 8));
     return sendJson(res, 200, {
-      topRated: sortComics(all.filter(c => c.rating > 0), 'rating').slice(0, take).map(c => publicComic(c)),
+      // 高分榜只认「已发表书评」的评分：只点星星没发表书评、或书评被删掉，都不该继续留在榜上。
+      topRated: sortComics(all.filter(c => c.rating > 0 && (c.reviews || []).length > 0), 'rating').slice(0, take).map(c => publicComic(c)),
       newlyAdded: sortComics(all, 'added').slice(0, take).map(c => publicComic(c)),
       favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, take).map(c => publicComic(c)),
       random: (() => {
@@ -423,7 +496,7 @@ async function handle(req, res, u) {
         comics: all.length,
         favorites: all.filter(c => c.favorite).length,
         reviews: reviews.length,
-        avgRating: (() => { const r = all.filter(c => c.rating > 0); return r.length ? +(r.reduce((s, c) => s + c.rating, 0) / r.length).toFixed(1) : 0; })()
+        avgRating: (() => { const r = all.filter(c => c.rating > 0 && (c.reviews || []).length); return r.length ? +(r.reduce((s, c) => s + c.rating, 0) / r.length).toFixed(1) : 0; })()
       }
     });
   }
@@ -583,7 +656,7 @@ async function handle(req, res, u) {
       if (!c.code) return sendJson(res, 400, { error: '请先填写禁漫号' });
       let remote;
       try {
-        remote = await fetchOnline(c.code, store.settings, { strict: true, force: true });
+        remote = await fetchOnline(c.code, store.settings, { strict: true, force: true, retry: true });
       } catch (e) {
         return sendJson(res, 400, { error: '抓取失败：' + (e.message || '网络不可达或被网站拦截') });
       }
@@ -612,6 +685,9 @@ async function handle(req, res, u) {
     const c = store.comic(decodeURIComponent(delReview[1]));
     if (!c) return sendJson(res, 404, { error: '作品不存在' });
     c.reviews = (c.reviews || []).filter(r => r.id !== delReview[2]);
+    // 评分依附于已发表的书评：删掉最后一条书评就把分数清零，
+    // 否则作品会顶着旧分数继续出现在首页「推荐高分作品」里。
+    c.rating = c.reviews.length ? Math.max(0, ...c.reviews.map(r => Number(r.score) || 0)) : 0;
     store.upsertComic(c);
     return sendJson(res, 200, publicComic(c, true));
   }
@@ -737,7 +813,7 @@ async function handle(req, res, u) {
     const seenEntries = []; // 本次所有 entry，用于 id 变化时按名称/禁漫号兜底，避免误判失联
 
     for (const f of store.folders) {
-      if (f.isDuplicates) continue; // 检视库由自身逻辑管理，不参与普通书库刷新
+      if (f.isDuplicates || f.isFailed) continue; // 检视库/失败库由自身逻辑管理，不参与普通书库刷新
       const root = f.path;
       const { entries, errors } = scanRoot(root);
       if (errors.length) { result.errors.push(...errors); continue; } // 整库失败：跳过该库，避免误判整库失联
@@ -753,6 +829,11 @@ async function handle(req, res, u) {
         const byIdHit = byId.get(e.id);
         if (byIdHit) {
           const disk = { path: e.path, folderPath: e.path, folderName: e.folderName, cover: e.cover, pageCount: e.pageCount, chapters: e.chapters, folderRoot: root };
+          // 标题/禁漫号以文件夹名为准重新解析（用户手工或在线抓取改过的保留）。
+          if (!byIdHit.metaSource || byIdHit.metaSource === 'local') {
+            disk.title = e.title;
+            disk.code = e.code || '';
+          }
           if (Object.keys(disk).some(k => JSON.stringify(byIdHit[k]) !== JSON.stringify(disk[k]))) {
             Object.assign(byIdHit, disk); result.updated++; changed = true;
           } else result.unchanged++;
@@ -786,7 +867,7 @@ async function handle(req, res, u) {
 
     // 失联检测：本次成功扫描的书库里，库中有记录但磁盘没见到的作品 → 标记失联（保留数据，隐藏，回来可自动恢复）。
     for (const c of store.comics) {
-      if (c.lost || c.inDuplicates) continue;
+      if (c.lost || c.inDuplicates || c.inFailed) continue;
       const fr = String(c.folderRoot || '').toLowerCase();
       if (!fr || !successRoots.includes(fr)) continue; // 不属于本次成功扫描的库，跳过
       if (seenIds.has(c.id)) continue;
@@ -838,14 +919,22 @@ async function handle(req, res, u) {
   /** 按禁漫号快捷抓取正确作品名：纯查询不写库，返回给比对弹窗填入表单供确认。 */
   if (p === '/api/duplicates/fetch' && method === 'POST') {
     const code = String(body.code || '').trim();
-    if (!code) return sendJson(res, 400, { error: '请先填写禁漫号' });
+    const html = String(body.html || '');
+    if (!code && !html) return sendJson(res, 400, { error: '请先填写禁漫号，或粘贴作品页 HTML' });
     let remote;
     try {
-      remote = await fetchOnline(code, store.settings, { strict: true, force: true });
+      // 粘贴的页面 HTML 完全离线解析，不受站点 403 / 反爬影响。
+      remote = html
+        ? parseMetadataAny(html, code)
+        : await fetchOnline(code, store.settings, { strict: true, force: true, retry: true });
     } catch (e) {
-      return sendJson(res, 400, { error: '抓取失败：' + (e.message || '网络不可达或被网站拦截') });
+      return sendJson(res, 400, { error: (html ? '解析粘贴的页面失败：' : '抓取失败：') + (e.message || '网络不可达或被网站拦截') });
     }
-    if (!remote || !remote.title) return sendJson(res, 400, { error: '未抓到作品名，请检查禁漫号或网络' });
+    if (!remote || !remote.title || isSiteName(remote.title)) return sendJson(res, 400, {
+      error: remote && remote.title
+        ? '只抓到了站点名（' + remote.title + '），说明该地址返回的不是作品详情页；请在设置里更换站点地址，或用「粘贴页面 HTML」'
+        : (html ? '粘贴的内容里没找到作品名（可能是登录页 / 验证页），请复制作品详情页的源代码' : '未抓到作品名，请检查禁漫号或网络')
+    });
     return sendJson(res, 200, {
       title: remote.title, code: remote.code || code,
       tags: remote.tags || [], authors: remote.authors || [], characters: remote.characters || [],
@@ -886,6 +975,15 @@ async function handle(req, res, u) {
     return sendJson(res, 200, restoreDuplicates(body.ids));
   }
 
+  /** 反向替换：正主进回收站，检视库这份接管它在书库的位置（保留评分/书评/进度/书签）。 */
+  if (p === '/api/duplicates/replace' && method === 'POST') {
+    try {
+      return sendJson(res, 200, replaceKeeper(body.id || ''));
+    } catch (e) {
+      return sendJson(res, e.status || 400, { error: e.message || '替换失败' });
+    }
+  }
+
   /** 在项目根目录下打开 duplicates/ 文件夹（仅桌面客户端可用）。 */
   if (p === '/api/duplicates/open' && method === 'POST') {
     try {
@@ -899,13 +997,121 @@ async function handle(req, res, u) {
     }
   }
 
-  /** 左侧导航拖拽排序：按前端给出的完整书库路径顺序重排并立即落盘。 */
+  /* ---------- 批量抓取失败件 ---------- */
+  if (p === '/api/failed/list' && method === 'GET') return sendJson(res, 200, listFailed());
+  if (p === '/api/failed/status' && method === 'GET') return sendJson(res, 200, failedStatus());
+  if (p === '/api/failed/restore' && method === 'POST') return sendJson(res, 200, restoreFailed(body.ids));
+  if (p === '/api/failed/open' && method === 'POST') {
+    try {
+      const el = require('electron');
+      if (!el.shell) return sendJson(res, 400, { error: '仅桌面客户端可打开文件' });
+      const file = writeFailureList();
+      if (el.shell.showItemInFolder) el.shell.showItemInFolder(file);
+      else await el.shell.openPath(path.dirname(file));
+      return sendJson(res, 200, { ok: true, path: path.dirname(file), listFile: FAILED_LIST_FILE });
+    } catch (e) { return sendJson(res, 400, { error: '打开名单位置失败：' + (e.message || '') }); }
+  }
+  if (p === '/api/failed/open-list' && method === 'POST') {
+    try {
+      const el = require('electron');
+      if (!el.shell) return sendJson(res, 400, { error: '仅桌面客户端可打开文件' });
+      const file = writeFailureList();
+      await el.shell.openPath(file);
+      return sendJson(res, 200, { ok: true, path: file });
+    } catch (e) { return sendJson(res, 400, { error: '打开失败名单失败：' + (e.message || '') }); }
+  }
+
+  /** 左侧导航拖拽：重排顺序 + 改变层级（1 一级 / 2 本地库下二级）。 */
   if (p === '/api/library/reorder' && method === 'POST') {
-    const paths = Array.isArray(body.paths) ? body.paths.map(String) : [];
-    if (!store.reorderFolders(paths)) {
-      return sendJson(res, 400, { error: '书库顺序无效（与当前书库不一致），请刷新后重试' });
+    let ok;
+    if (Array.isArray(body.items)) {
+      ok = store.setFolderTree(body.items.map(x => ({ path: x && x.path, level: x && x.level })));
+    } else {
+      ok = store.reorderFolders(Array.isArray(body.paths) ? body.paths.map(String) : []);
     }
-    return sendJson(res, 200, { ok: true, folders: store.folders.map(f => f.path) });
+    if (!ok) return sendJson(res, 400, { error: '书库顺序无效（与当前书库不一致），请刷新后重试' });
+    return sendJson(res, 200, { ok: true,
+      folders: store.folders.map(f => f.path),
+      tree: store.folders.map(f => ({ path: f.path, level: f.level || 2 })) });
+  }
+
+  /** 只改导航显示名，不触碰磁盘文件夹真实名称。 */
+  if (p === '/api/library/rename' && method === 'POST') {
+    const root = normalizePath(body.path);
+    if (!folderEntry(root)) return sendJson(res, 404, { error: '书库不存在' });
+    try {
+      const f = store.renameFolderDisplay(root, body.name);
+      return sendJson(res, 200, { ok: true, path: f.path, name: f.name });
+    } catch (e) { return sendJson(res, 400, { error: e.message || '重命名失败' }); }
+  }
+
+  /** 右键菜单：提升为一级 / 收回二级。 */
+  if (p === '/api/library/level' && method === 'POST') {
+    const root = normalizePath(body.path);
+    if (!folderEntry(root)) return sendJson(res, 404, { error: '书库不存在' });
+    try {
+      const f = store.setFolderLevel(root, body.level);
+      return sendJson(res, 200, { ok: true, path: f.path, level: f.level || 2 });
+    } catch (e) { return sendJson(res, 400, { error: e.message || '层级调整失败' }); }
+  }
+
+  /** 右键菜单：书库属性（占用空间、真实文件夹名、作品数、当前层级）。 */
+  if (p === '/api/library/info' && method === 'POST') {
+    const root = normalizePath(body.path);
+    const f = folderEntry(root);
+    if (!f) return sendJson(res, 404, { error: '书库不存在' });
+    const exists = fs.existsSync(root);
+    const stats = exists ? folderStats(root) : { bytes: 0, files: 0, dirs: 0, truncated: false, error: '' };
+    return sendJson(res, 200, {
+      path: root,
+      name: f.name || path.basename(root),
+      realName: path.basename(root),
+      level: f.level || 2,
+      isDuplicates: !!f.isDuplicates,
+      exists,
+      comics: store.comics.filter(c => !c.lost && inFolder(c, root)).length,
+      ...stats
+    });
+  }
+
+  /** 右键菜单：在系统文件管理器中定位书库文件夹。 */
+  if (p === '/api/library/reveal' && method === 'POST') {
+    const root = normalizePath(body.path);
+    if (!folderEntry(root)) return sendJson(res, 404, { error: '书库不存在' });
+    try {
+      const el = require('electron');
+      if (!el.shell) return sendJson(res, 400, { error: '仅桌面客户端可打开文件夹' });
+      await el.shell.showItemInFolder(root);
+      return sendJson(res, 200, { ok: true, path: root });
+    } catch (e) { return sendJson(res, 400, { error: '打开文件夹失败：' + (e.message || '') }); }
+  }
+
+  /** 右键菜单：把书库文件夹整体移动到其他位置，并同步所有作品路径。 */
+  if (p === '/api/library/move' && method === 'POST') {
+    const src = normalizePath(body.path);
+    const parent = normalizePath(body.parent);
+    const f = folderEntry(src);
+    if (!f) return sendJson(res, 404, { error: '书库不存在' });
+    if (f.isDuplicates) return sendJson(res, 400, { error: '重复检视库由程序管理，不能整体移动' });
+    if (!parent || !fs.existsSync(parent) || !fs.statSync(parent).isDirectory()) {
+      return sendJson(res, 400, { error: '目标文件夹不存在' });
+    }
+    if (isUnder(parent, src)) return sendJson(res, 400, { error: '不能移动到书库自身内部' });
+    if (isAppDir(parent)) return sendJson(res, 400, { error: '不能移动到程序目录内' });
+    if (!fs.existsSync(src)) return sendJson(res, 400, { error: '原书库文件夹已不存在' });
+    const dest = uniqueFolderDest(path.join(parent, path.basename(src)));
+    if (dest.toLowerCase() === src.toLowerCase()) return sendJson(res, 200, { ok: true, path: src, moved: 0 });
+    try {
+      moveFolderOnDisk(src, dest);
+      try {
+        const r = store.relocateFolder(src, dest);
+        return sendJson(res, 200, { ok: true, path: dest, moved: r.comics });
+      } catch (e) {
+        // 数据更新失败时把文件夹搬回去，避免只剩一半状态
+        try { moveFolderOnDisk(dest, src); } catch (_) { /* 尽力回滚 */ }
+        throw e;
+      }
+    } catch (e) { return sendJson(res, 400, { error: '移动失败：' + (e.message || '') }); }
   }
 
   if (p === '/api/library/remove' && method === 'POST') {
@@ -993,12 +1199,18 @@ async function handle(req, res, u) {
     if (batchFetch.running) return sendJson(res, 409, { error: '批量抓取正在进行中' });
     const targets = batchPending();
     if (!targets.length) return sendJson(res, 200, { started: false, total: 0, message: '没有需要抓取的作品（已抓取过的自动跳过）' });
-    Object.assign(batchFetch, { running: true, total: targets.length, done: 0, updated: 0, failed: 0, errors: [], startedAt: nowISO() });
+    Object.assign(batchFetch, { running: true, total: targets.length, done: 0, updated: 0, failed: 0, markedFailed: 0, errors: [], startedAt: nowISO(), aborted: '', canceled: false, cancelRequested: false });
     runBatchFetch(targets).catch(e => {
       batchFetch.running = false;
       batchFetch.errors.push({ error: e.message || '批量抓取异常' });
     });
     return sendJson(res, 200, { started: true, total: targets.length });
+  }
+
+  if (p === '/api/metadata/batch-cancel' && method === 'POST') {
+    if (!batchFetch.running) return sendJson(res, 200, { canceled: false, message: '当前没有正在进行的批量抓取' });
+    batchFetch.cancelRequested = true;
+    return sendJson(res, 200, { canceled: true, message: '已请求取消，当前这一部抓完后即停止' });
   }
 
   if (p === '/api/metadata/import' && method === 'POST') {
