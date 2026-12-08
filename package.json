@@ -1,8 +1,8 @@
 {
-  "name": "chastestorage",
-  "version": "0.30.0",
+  "name": "iceday",
+  "version": "0.31.0",
   "private": true,
-  "description": "ChasteStorage - a lightweight local comic reader and library manager",
+  "description": "IceDay - a lightweight local comic reader and library manager",
   "main": "desktop/main.js",
   "scripts": {
     "start": "electron .",
