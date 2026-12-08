@@ -7,16 +7,17 @@ const { isImage, naturalCompare, idFrom, uniq, normalizePath, isAppDir, isUnder 
 const APP_ROOT = path.join(__dirname, '..');
 const DUP_DIR = path.join(APP_ROOT, 'duplicates');
 const DEL_DIR = path.join(APP_ROOT, 'delete');
+const FAILED_DIR = path.join(APP_ROOT, 'failed');
 
 /**
  * 软件安装目录内放的是程序文件、缓存、缩略图，不是漫画。把它们当作品收录，
  * 全选删除时会直接移走 src/、data/、public/ 导致软件损坏，必须跳过。
- * 例外：duplicates/（检视库）与 delete/（回收站）里确实是漫画，照常扫描。
- * 书库根若选了软件目录本身或其父级，这两种情况都能正确跳过程序目录。
+ * 例外：duplicates/（检视库）、delete/（回收站）、failed/（抓取失败库）里确实是漫画，照常扫描。
+ * 书库根若选了软件目录本身或其父级，这种情况也能正确跳过程序目录。
  */
 function isReservedAppPath(full) {
   if (!isAppDir(full)) return false;
-  return !isUnder(full, DUP_DIR) && !isUnder(full, DEL_DIR);
+  return !isUnder(full, DUP_DIR) && !isUnder(full, DEL_DIR) && !isUnder(full, FAILED_DIR);
 }
 
 /** Extract bracket blocks such as 【xx】, [xx], (xx). */
@@ -61,31 +62,50 @@ function cleanTitle(s, keepNumbers) {
   return out.replace(/^[_\-—\s·,.、|]+|[_\-—\s·,.、|]+$/g, '').trim();
 }
 
+/** 括号块之外的文本里，明显不属于作品名的噪音（站点名 / 版本 / 翻译说明等）。 */
+const NAME_NOISE_RE = /^(?:禁漫天堂|禁漫|jmcomic\d*|18comic(?:\.[a-z]+)*|nhentai|原创|オリジナル|dl版|漢化|汉化|中国翻訳|中文翻訳|无修正|無修正|完結|完结|連載|连载)$/i;
+
 /**
- * Folder name convention: 【xx】名字【xxx】禁漫号
- * The middle segment (between the 1st and 2nd bracket block) is the display title.
+ * 从文件夹名里取「真正的作品名」。
+ *
+ * 命名约定：一系列括号标签（汉化组、同人展届数、作者、版本、翻译说明…）之后是
+ * 作品名，最后跟禁漫号。例：
+ *   （ESTEST个人汉化）(C104) [超斬開 (TER)] オナホ売りの少女2 ～わるい子とパパのエロい漫画～ (オリジナル) [DL版] [中国翻訳]618802
+ *   → 作品名「オナホ売りの少女2 ～わるい子とパパのエロい漫画～」，禁漫号 618802。
+ *
+ * 规则：所有【】/[]/()/（）包裹的内容都是标签，一律不算作品名；把括号之间的
+ * 文本段收集起来，去掉禁漫号与噪音后，取最长的一段作为作品名。这样既能处理
+ * 多个前置标签，也不会再把「超斬開 TER」或「中国翻訳」拼进标题。
  */
-function parseFolderName(folderName) {
-  const split = splitTitleCode(folderName);
-  const code = split ? split.code : extractCode(folderName);
-  // 下划线及其后的编号不算作品名，先裁掉再按括号规则提取标题
-  const namePart = split ? folderName.slice(0, split.index) : folderName;
-  const blocks = bracketBlocks(namePart);
-  const keepNumbers = !!split;
-  let title = '';
-
-  if (blocks.length >= 2) {
-    title = namePart.slice(blocks[0].end, blocks[1].start);
-    if (!cleanTitle(title, keepNumbers)) title = namePart.slice(blocks[blocks.length - 1].end);
-  } else if (blocks.length === 1) {
-    title = namePart.slice(blocks[0].end);
-  } else {
-    title = namePart;
+function pickTitleFromName(raw, code) {
+  const blocks = bracketBlocks(raw);
+  const parts = [];
+  let pos = 0;
+  for (const b of blocks) {
+    if (b.start > pos) parts.push(raw.slice(pos, b.start));
+    pos = b.end;
   }
-  title = cleanTitle(title, keepNumbers) || cleanTitle(namePart, keepNumbers) || cleanTitle(folderName) || folderName;
+  if (pos < raw.length) parts.push(raw.slice(pos));
+  const codeRe = code ? new RegExp(code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+  const candidates = parts.map(s => {
+    let t = cleanTitle(s, false);
+    if (codeRe) t = t.replace(codeRe, ' ');
+    t = t.replace(/[_\-—·,.、|]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return t;
+  }).filter(t => t && t.length >= 2 && !/^\d+$/.test(t) && !NAME_NOISE_RE.test(t));
+  if (!candidates.length) return '';
+  // 作品名通常是最长的非括号段；长度接近时取靠前的（前置标签已被括号排除）
+  candidates.sort((a, b) => b.length - a.length);
+  return candidates[0];
+}
 
-  const bracketTags = uniq(bracketBlocks(folderName).map(b => cleanTitle(b.text)).filter(t => t && t.length <= 20));
-  return { title, code, bracketTags, folderName };
+function parseFolderName(folderName) {
+  const raw = String(folderName || '');
+  const split = splitTitleCode(raw);
+  const code = split ? split.code : extractCode(raw);
+  const title = pickTitleFromName(raw, code) || cleanTitle(raw) || raw;
+  const bracketTags = uniq(bracketBlocks(raw).map(b => cleanTitle(b.text)).filter(t => t && t.length <= 20));
+  return { title, code, bracketTags, folderName: raw };
 }
 
 /** Collect images of a comic folder, flattening chapter sub-folders when needed. */
@@ -203,4 +223,4 @@ function browseFolders(input) {
   return { current: base, parent: parent === base ? '' : parent, dirs, root: false };
 }
 
-module.exports = { parseFolderName, collectPages, scanRoot, browseFolders };
+module.exports = { parseFolderName, pickTitleFromName, collectPages, scanRoot, browseFolders };
