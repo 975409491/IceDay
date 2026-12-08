@@ -3,7 +3,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { handle, serveMedia } = require('./src/api');
+const { handle, serveMedia, serveThumb } = require('./src/api');
 const { sendJson } = require('./src/util');
 
 const PORT = Number(process.env.PORT) || 17820;
@@ -36,6 +36,7 @@ function start(port = PORT) {
       const u = new URL(req.url, 'http://localhost');
       if (u.pathname.startsWith('/api/')) return await handle(req, res, u);
       if (u.pathname === '/media') return serveMedia(res, u);
+      if (u.pathname === '/thumb') return serveThumb(res, u);
       if (req.method !== 'GET') { res.writeHead(405); return res.end(); }
       return serveStatic(res, u.pathname);
     } catch (e) {
@@ -47,7 +48,7 @@ function start(port = PORT) {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const actual = server.address().port;
-      console.log(`ChasteStorage v0.30 已启动: http://127.0.0.1:${actual}`);
+      console.log(`IceDay v0.31 已启动: http://127.0.0.1:${actual}`);
       resolve({ port: actual, server });
     });
   });
