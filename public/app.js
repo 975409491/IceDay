@@ -42,8 +42,19 @@ const state = {
 };
 /** 标签搜索可指定的字段；key 与后端 TAG_FIELD_KEYS 一致。 */
 const TAG_FIELDS = ['tags', 'characters', 'works', 'authors', 'shelfTags'];
-const TAG_FIELD_LABELS = { tags: '分类标签', characters: '登场人物', works: '作品', authors: '作者', shelfTags: '书架标签' };
-function tagFieldLabel(f) { return TAG_FIELD_LABELS[f] || '分类标签'; }
+/**
+ * 搜索框里显示的文字：标签视图显示标签本身，其它视图显示搜索词。
+ * 点标签后看起来与手动输入这个词搜索完全一样；实际过滤仍由 tag / tagField 决定。
+ */
+function searchBoxText() {
+  return state.view === 'tag' ? (state.tag || '') : (state.q || '');
+}
+function syncSearchBox() {
+  const si = $('#searchInput');
+  if (!si) return;
+  const v = searchBoxText();
+  if (si.value !== v) si.value = v;
+}
 /** 把字段编进 hash：#tag/characters|娜美；旧 hash #tag/娜美 仍按分类标签解析。 */
 function tagHashValue() {
   const f = state.tagField || 'tags';
@@ -82,14 +93,13 @@ function applyHash(keepPage = false) {
   }
   // 不清空导航历史栈：「返回上一页」是通用的，不再只服务详情页。
   // hash 里不带搜索词：直接改 hash / 浏览器前进后退 / 冷启动恢复时，
-  // 同步清掉残留关键词和搜索框，避免状态与界面不一致。
+  // 同步清掉残留关键词，再按恢复后的界面回填搜索框（标签页显示标签本身）。
   Object.assign(state, { view: v, comicId: '', tag: '', tagField: 'tags', folderPath: '', collectionId: '', q: '' });
-  const si = $('#searchInput');
-  if (si && si.value) si.value = '';
   if (v === 'tag') Object.assign(state, parseTagHash(arg));
   if (v === 'detail') state.comicId = arg || '';
   if (v === 'folder') state.folderPath = decodeURIComponent(arg || '');
   if (v === 'collection') state.collectionId = arg || '';
+  syncSearchBox();
 }
 /** 记录一次「前进」导航之前的界面状态，含列表滚动位置，供「返回上一页」逐级回退。 */
 function captureBack() {
@@ -116,7 +126,7 @@ function goBack() {
 function backLabel(b) {
   if (!b) return '';
   if (b.view === 'detail') return '作品详情';
-  if (b.view === 'tag') return tagFieldLabel(b.tagField) + '：' + (b.tag || '');
+  if (b.view === 'tag') return '搜索结果 · 搜索「' + (b.tag || '') + '」';
   if (b.view === 'folder') return pathName(b.folderPath) || '书库';
   if (b.view === 'collection') return state.boot?.collections?.find(c => c.id === b.collectionId)?.name || '收藏夹';
   const m = { home: '首页', library: '本地库', favorites: '收藏夹', search: '搜索结果', profile: '个人', settings: '设置', recycle: '回收站', bookmarks: '书签', failed: '抓取失败库' };
@@ -237,9 +247,8 @@ async function go(view, extra = {}, noHistory = false) {
   // 返回上一页 / 恢复来源时 extra 会显式带 q，这里不清。
   if (!('q' in extra)) state.q = '';
   Object.assign(state, { view, comicId: '', tag: '', tagField: 'tags', folderPath: '', collectionId: '', ...extra });
-  // 搜索框里的文字始终跟随 state.q：切页清空、返回时回填，避免界面与状态不一致。
-  const si = $('#searchInput');
-  if (si && si.value !== state.q) si.value = state.q;
+  // 搜索框里的文字始终跟随当前界面：切页清空、标签页显示标签本身、返回时回填搜索词。
+  syncSearchBox();
   // 切换界面不丢进度：记下每个列表的页码；再次进入时询问是否恢复。
   // noHistory（详情返回 / 浏览器后退）属于「返回」，直接恢复，不再询问。
   if (pagedView() && !('page' in extra)) {
@@ -512,11 +521,12 @@ function isFailedFolder() {
 }
 function viewGrid() {
   const dup = isDupFolder(), failed = isFailedFolder();
-  const titles = { library: '本地库', favorites: '收藏夹', search: '搜索结果', tag: tagFieldLabel(state.tagField) + '：' + state.tag, settings: '设置', failed: '抓取失败库',
+  const titles = { library: '本地库', favorites: '收藏夹', search: '搜索结果', tag: '搜索结果', settings: '设置', failed: '抓取失败库',
     folder: state.boot?.folders?.find(f => f.path === state.folderPath)?.name || pathName(state.folderPath),
     collection: state.boot?.collections?.find(c => c.id === state.collectionId)?.name || '收藏夹' };
   const sub = [];
-  if (state.q) sub.push('关键词「' + state.q + '」');
+  if (state.view === 'tag' && state.tag) sub.push('关键词「' + state.tag + '」');
+  else if (state.q) sub.push('关键词「' + state.q + '」');
   sub.push(state.total + ' 部作品');
   if (pagedView()) sub.push(`每页最多 ${pageCapacity()} 本（${pageCols()} 列 × ${pageRows()} 行）`);
   const body = state.comics.length
