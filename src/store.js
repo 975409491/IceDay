@@ -173,6 +173,29 @@ class Store {
 
   comic(id) { return this.data.comics.find(c => c.id === id); }
 
+  /**
+   * 合集的标签/作者/登场人物/作品全部继承自它包含的每一部作品（并集，去重保序）。
+   * 读时派生：成员的元数据后续更新、加入或移出，合集的标签立刻跟着变，不需要回写磁盘。
+   * 普通作品原样返回同一个对象（零拷贝），只有合集会拿到一份派生副本。
+   */
+  withBundleTags(c) {
+    if (!c || !c.isBundle || !Array.isArray(c.bundleIds)) return c;
+    const out = Object.assign({}, c);
+    for (const k of ['tags', 'authors', 'characters', 'works']) {
+      const seen = new Set(), arr = [];
+      for (const id of c.bundleIds) {
+        const m = this.comic(id);
+        for (const v of (m && Array.isArray(m[k]) ? m[k] : [])) {
+          const key = String(v).trim().toLowerCase();
+          if (!key || seen.has(key)) continue;
+          seen.add(key); arr.push(v);
+        }
+      }
+      out[k] = arr;
+    }
+    return out;
+  }
+
   upsertComic(comic) {
     const i = this.data.comics.findIndex(c => c.id === comic.id);
     if (i >= 0) this.data.comics[i] = Object.assign({}, this.data.comics[i], comic);
@@ -181,19 +204,53 @@ class Store {
     return this.comic(comic.id);
   }
 
+  /** 删除合集/作品后的自愈：
+   *  1) 被删的若是合集本身，先释放它的全部成员（清 inBundleId），否则成员会留下
+   *     一个指向不存在合集的 inBundleId，从书库/首页/统计里永久消失。
+   *  2) 被删的若是普通作品，从所属合集的分册清单里摘掉，避免留下失效分册；
+   *     只剩 0/1 部时合集失去意义，自动解散并把剩余那部放回书库。 */
+  detachBundleMembers(ids) {
+    const set = new Set(ids.map(String));
+    let changed = false;
+    // 1) 删除合集本身：先解放其成员。
+    for (const c of this.data.comics) {
+      if (!c.isBundle || !set.has(String(c.id))) continue;
+      for (const id of (Array.isArray(c.bundleIds) ? c.bundleIds : [])) {
+        const m = this.comic(id);
+        if (m && m.inBundleId === c.id) { delete m.inBundleId; changed = true; }
+      }
+    }
+    // 2) 删除普通作品：从各合集分册里摘掉。
+    for (const c of this.data.comics) {
+      if (!c.isBundle || !Array.isArray(c.bundleIds)) continue;
+      const next = c.bundleIds.filter(id => !set.has(id));
+      if (next.length === c.bundleIds.length) continue;
+      c.bundleIds = next;
+      changed = true;
+      // 只剩 0/1 部时合集失去意义，直接解散，剩余那部也回到书库。
+      if (next.length < 2) {
+        for (const id of next) { const m = this.comic(id); if (m && m.inBundleId === c.id) delete m.inBundleId; }
+        this.data.comics = this.data.comics.filter(x => x.id !== c.id);
+      }
+    }
+    return changed;
+  }
+
   removeComic(id) {
     const before = this.data.comics.length;
+    const detached = this.detachBundleMembers([id]);
     this.data.comics = this.data.comics.filter(c => c.id !== id);
-    if (this.data.comics.length !== before) this.save();
+    if (this.data.comics.length !== before || detached) this.save();
     return before - this.data.comics.length;
   }
 
   removeComics(ids) {
     const set = new Set(ids.map(String));
+    const detached = this.detachBundleMembers(ids);
     const before = this.data.comics.length;
     this.data.comics = this.data.comics.filter(c => !set.has(c.id));
     const removed = before - this.data.comics.length;
-    if (removed) this.save();
+    if (removed || detached) this.save();
     return removed;
   }
 
@@ -353,9 +410,11 @@ class Store {
     const tags = new Map();
     const authors = new Map();
     for (const c of this.data.comics) {
-      if (c.lost) continue; // 失联作品已从磁盘消失，不计入标签/作者统计
-      for (const t of c.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
-      for (const a of c.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
+      if (c.lost || c.inBundleId) continue; // 失联/合集成员不计入统计（合集本身算一部）
+      // 合集的标签是成员并集，标签云与筛选要按继承后的结果计数。
+      const cc = this.withBundleTags(c);
+      for (const t of cc.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
+      for (const a of cc.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
     }
     this._facetsCache = {
       tags: [...tags.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
@@ -373,6 +432,7 @@ class Store {
       // 失联作品已从磁盘消失且默认隐藏：只单独计入 lost，绝不进入作品数/页数/收藏/评分等统计。
       // 有 recycledPath 的是真回收站条目，不算失联（回收站数量由 listRecycle 单独提供）。
       if (c.lost) { if (!c.recycledPath) lost++; continue; }
+      if (c.inBundleId) continue; // 合集成员已整合成一部，不重复计入作品/页数/收藏/评分
       comics++;
       pages += c.pageCount || 0;
       if (c.favorite) favorites++;
