@@ -47,6 +47,12 @@ function stripTagsKeepLines(s) {
   return decodeEntities(String(s || '').replace(/<br\s*\/?\s*>/gi, '\n').replace(/<\/p\s*>/gi, '\n').replace(/<[^>]*>/g, ' '))
     .split('\n').map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
 }
+/** 简介里常混入「上傳者：xxx」单独一行，用户不要这一项，写入前一律剥掉。 */
+function cleanDescription(s) {
+  return String(s || '').split('\n').map(x => x.replace(/\s+/g, ' ').trim())
+    .filter(x => x && !/^\s*(上傳者|上传者|uploader)\s*[:：]?/i.test(x))
+    .join('\n').trim();
+}
 
 /** 提取指定标签内第一处元素的内部 HTML，能正确匹配同名嵌套标签。 */
 function elementInner(html, tag, attrPattern) {
@@ -291,7 +297,7 @@ function parse18ComicHtml(html, code, options = {}) {
   const intro = elementInner(html, 'div', 'id=["\']intro-block["\']');
   const descAttr = 'class=["\'][^"\']*\\bp-t-5\\b[^"\']*["\']';
   const descHtml = elementInner(intro, 'div', descAttr) || elementInner(intro, 'p', descAttr) || elementInner(intro, 'section', descAttr);
-  result.description = stripTagsKeepLines(descHtml) || metaContent(html, 'description') || metaContent(html, 'og:description');
+  result.description = cleanDescription(stripTagsKeepLines(descHtml) || metaContent(html, 'description') || metaContent(html, 'og:description'));
   const dateRe = /<(?:span|div)\b[^>]*\bitemprop\s*=\s*["']datePublished["'][^>]*>/gi;
   let dm;
   while ((dm = dateRe.exec(html)) !== null) {
@@ -327,7 +333,7 @@ function parseMetadataHtml(html, code) {
   const result = { title: '', tags: [], authors: [], characters: [], works: [], description: '', uploader: '' };
   if (!html || typeof html !== 'string') return result;
   result.title = pickTitle(html, { metaFirst: true });
-  result.description = metaContent(html, 'description') || metaContent(html, 'og:description');
+  result.description = cleanDescription(metaContent(html, 'description') || metaContent(html, 'og:description'));
 
   const kw = metaContent(html, 'keywords');
   if (kw) result.tags = cleanList(kw.split(/[,，、\s]+/), 30, 40);
@@ -403,15 +409,26 @@ function applyMetadata(comic, meta, source, options = {}) {
     // 站点名 / UI 文案永远不写进作品名（导航栏 Logo 就是 h1 的站点常踩这个坑）。
     if (key === 'title' && isSiteName(meta.title)) continue;
     // 抓取页面的标题也可能带括号标签或禁漫号，写入前按文件夹名的命名规则再修一次。
-    const val = key === 'title' && meta.title && comic.folderName
+    let val = key === 'title' && meta.title && comic.folderName
       ? repairTitle(meta.title, comic.folderName) : meta[key];
+    if (key === 'description') val = cleanDescription(val);
     if (val && (options.overwriteText || !comic[key])) comic[key] = val;
   }
   const lim = { tags: [30, 40], authors: [40, 10], characters: [40, 10], works: [60, 20] };
+  // 用户手工删掉的标签/作者/人物/作品不再被自动抓取写回来（各抓取入口都走这里）。
+  const excluded = comic.excludedMeta || {};
   for (const key of ['tags', 'authors', 'characters', 'works']) {
     if (!Array.isArray(meta[key])) continue;
     // 抓错页面时标签/作者会被别人的数据污染，写入前再洗一遍（来源可能是插件、手工传入）。
-    const clean = cleanList(meta[key], lim[key][0], lim[key][1]);
+    let clean = cleanList(meta[key], lim[key][0], lim[key][1]);
+    const banned = new Set((excluded[key] || []).map(String));
+    if (banned.size) clean = clean.filter(x => !banned.has(String(x)));
+    if (excluded[key] && excluded[key].length) {
+      // 即使本次抓到的全是用户删掉的项，也按空处理，不能靠「洗成空就跳过」把它们带回来。
+      const kept = cleanList([...(comic[key] || []), ...clean], lim[key][0], lim[key][1]).filter(x => !banned.has(String(x)));
+      comic[key] = kept;
+      continue;
+    }
     // 洗成空说明这次没取到有效值（页面缺少该区块），不要拿空列表把已有数据冲掉。
     if (!clean.length) continue;
     comic[key] = options.replaceLists ? clean : cleanList([...(comic[key] || []), ...clean], lim[key][0], lim[key][1]);
