@@ -34,7 +34,7 @@ const state = {
   boot: null, home: null, comics: [], total: 0, page: 1, pages: 1, detail: null, profile: null, recycle: null, bookmarks: null,
   recommend: null, recommendFor: '',
   backStack: [], restoreScroll: 0, reviewDraft: '', pageMemory: {}, pendingResume: null,
-  recChain: [], recReading: null, recLast: null, recReturn: null,
+  recReading: null, recLast: null, recReturn: null,
   pendingRating: 0, pendingRatingFor: '', leavingDetailGuard: null,
   showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
   selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
@@ -146,38 +146,26 @@ function offerRecReturn(info) {
   state.recReturn = info;
   recReturnTimer = setTimeout(clearRecReturn, 12000); // 无视提示也会自动消失
 }
-/** 切到某部作品详情（不走 go()：绕开书评草稿守卫，也不污染通用「返回上一页」历史栈）。 */
+/** 切到某部作品详情（不走 go()：绕开书评草稿守卫）。
+ *  若当前正停在另一部作品的详情上（例如从推荐里读完回来），记下来源，
+ *  这样详情页唯一的「返回」还能回到上一本。 */
 function showRecDetail(id) {
   clearRecReturn();
   discardDetailDraft();
   state.leavingDetailGuard = null;
+  if (state.view === 'detail' && state.comicId && state.comicId !== id) pushBack();
   Object.assign(state, { view: 'detail', comicId: id, tag: '', folderPath: '', collectionId: '', q: '', page: 1 });
   state.restoreScroll = 0;
   updateHash(); renderNav(); render();
 }
-/** 详情页左上角「返回上一本」：逐级退出推荐阅读嵌套。 */
-function recChainBack() {
-  const b = state.recChain.pop();
-  if (b) return showRecDetail(b.comicId);
-  return goBack();
-}
-/** 从相似推荐卡片进入阅读：把当前这本压入链，退出时落到被阅读作品的详情。 */
+/** 从相似推荐卡片进入阅读：退出时落到被阅读作品的详情。 */
 async function openRecommended(id) {
-  const fromDetail = state.view === 'detail' && !!state.comicId;
-  if (fromDetail) {
-    state.recChain.push({ comicId: state.comicId, title: state.detail?.title || '上一本' });
-    if (state.recChain.length > 20) state.recChain.shift();
-  }
   state.recReading = { comicId: id };
   try {
     await openReader(id);
-    if (!reader) { // 失联 / 无页面：openReader 只提示不抛错，回滚这次嵌套
-      state.recReading = null;
-      if (fromDetail) state.recChain.pop();
-    }
+    if (!reader) state.recReading = null; // 失联 / 无页面：openReader 只提示不抛错，回滚这次跳转
   } catch (e) {
     state.recReading = null;
-    if (fromDetail) state.recChain.pop();
     toast(e.message);
   }
 }
@@ -204,6 +192,9 @@ async function confirmLeaveDetail() {
 }
 function updateHash() {
   const v = state.view;
+  // 搜索结果的关键词不写进 hash（也无法从 hash 还原），保持原 hash 不动，
+  // 避免刷新后落到一个无法恢复关键词的空搜索页。
+  if (v === 'search') return;
   const h = ['tag', 'detail', 'folder', 'collection'].includes(v)
     ? '#' + v + '/' + encodeURIComponent(v === 'tag' ? tagHashValue() : v === 'detail' ? state.comicId : v === 'folder' ? state.folderPath : state.collectionId)
     : '#' + v;
@@ -223,20 +214,13 @@ function viewKey(v = state.view) {
 async function go(view, extra = {}, noHistory = false) {
   const prev = state.view;
   clearRecReturn(); // 任何新的导航都撤销上一次的「返回刚才阅读」提示
-  if (prev === 'detail' && view !== 'detail' && (state.recChain.length || state.recLast)) {
-    // 退出推荐阅读链、跳去其他书库：清空嵌套，并给一次返回刚才阅读作品的机会
-    if (state.recLast) offerRecReturn(state.recLast);
+  if (prev === 'detail' && view !== 'detail' && state.recLast) {
+    // 刚在推荐里读过一本又跳去别的界面：给一次「返回刚才阅读」的机会，随后清掉。
+    offerRecReturn(state.recLast);
     state.recLast = null;
-    state.recChain = [];
   }
   if (prev === 'detail' && (view !== 'detail' || (extra.comicId && extra.comicId !== state.comicId)) && !(await confirmLeaveDetail())) return;
   if (prev === 'settings' && view !== 'settings' && !(await confirmLeaveSettings())) return;
-  // 详情里点另一部作品的「详情」也是一级嵌套：记下当前这本，左上角仍可「返回上一本」。
-  // 制作合集后跳到合集页时（_noNest），来源作品已成合集成员，记下它会形成「返回→跳回合集」的死循环，故跳过。
-  if (prev === 'detail' && view === 'detail' && extra.comicId && extra.comicId !== state.comicId && !extra._noNest) {
-    state.recChain.push({ comicId: state.comicId, title: state.detail?.title || '上一本' });
-    if (state.recChain.length > 20) state.recChain.shift();
-  }
   if (pagedView() && prev !== view) state.pageMemory[viewKey(prev)] = state.page;
   if (!noHistory) {
     // 每次「前进」导航都把当前页面压入历史栈；「返回上一页」(noHistory) 不再重复记录。
@@ -998,7 +982,9 @@ function viewProfile() {
 function viewDetail() {
   const c = state.detail;
   const isBundle = !!c.isBundle;
-  const tags = c.tags || [], shown = state.showAllTags ? tags : tags.slice(0, 8);
+  const tags = c.tags || [];
+  // 合集标签是成员并集，可能很多：一律全部铺开、自然换行，不做折叠（不做「显示全部」也不再提示继承来源）。
+  const shown = isBundle ? tags : (state.showAllTags ? tags : tags.slice(0, 8));
   // 带删除叉的标签：悬停放大后露出 ×，点 × 只从这部作品移除，不影响同标签的其他作品。
   const delChip = (t, kind) => `<span class="chip click" data-searchtag="${esc(t)}" data-kind="${kind}">${esc(t)}<span class="chip-del" data-deltag="${esc(t)}" data-delkind="${kind}" title="从这部作品删除">×</span></span>`;
   // 合集的标签继承自全部成员，只读展示：不给删除叉，也不给新增按钮。
@@ -1007,9 +993,6 @@ function viewDetail() {
     ? (arr || []).map(t => roChip(t, kind)).join('')
     : (arr || []).map(t => delChip(t, kind)).join('') +
       `<span class="chip add" data-addfield="${kind}">+</span>`;
-  const recPrev = state.recChain.at(-1);
-  const recBackBtn = recPrev
-    ? `<button class="detail-back rec-back" data-recback title="返回上一本：${esc(recPrev.title || '作品详情')}">‹ 返回上一本</button>` : '';
   // 标题右侧的醒目收藏按键：一眼可见，点击可切换 / 选择收藏夹；失联且未收藏时禁用（后端不允许）。
   const favBtn = c.lost && !c.favorite
     ? `<button class="detail-fav" disabled title="失联作品无法收藏"><span class="heart">♡</span><span>收藏</span></button>`
@@ -1031,8 +1014,13 @@ function viewDetail() {
   // 成员详情：显示所属合集，方便一键返回 / 看其他部。
   const inBundle = c.bundleInfo ? `<div class="bundle-member-bar">本作是合集「${esc(c.bundleInfo.title)}」的第 ${c.bundleInfo.order} / ${c.bundleInfo.total} 部
     <button class="btn small" data-bundlegoto="${esc(c.bundleInfo.id)}">打开合集</button></div>` : '';
-  return `${recBackBtn}<button class="detail-back" data-back>‹ 返回</button>
-  <div class="detail-head"><div class="detail-title">${esc(c.title)}</div>${favBtn}</div>
+  // 作品名就在上方大标题里，不再单列一行字段；改名入口挪到标题右侧的小按钮。
+  const titleEditBtn = isBundle ? '' : `<button type="button" class="detail-edit-title" data-addfield="title" title="修改作品名（会同步重命名磁盘文件夹）">✎ 改名</button>`;
+  // 详情页只留一个「返回」：统一走导航历史栈，栈顶是什么就回什么
+  // （搜索/列表 → 回那个界面；从另一部作品跳过来 → 回上一本详情）。
+  return `<button class="detail-back" data-back>‹ 返回</button>
+  <div class="detail-head"><div class="detail-title">${esc(c.title)}</div>
+    <div class="detail-head-actions">${titleEditBtn}${favBtn}</div></div>
   ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。可在左栏「回收站」一键还原，或彻底清空释放磁盘空间。</div>` : ''}
   ${inBundle}
   <div class="detail${c.isBundle ? ' has-bundle' : ''}">
@@ -1048,12 +1036,12 @@ function viewDetail() {
     <div class="detail-info">
       <div class="field"><label>禁漫号</label><div class="field-values"><span class="code-text">${esc(c.code || '—')}</span>
         ${isBundle ? '' : '<span class="chip add" data-addfield="code">编辑</span>'}</div></div>
-      <div class="field"><label>作品名</label><div class="field-values"><span class="chip">${esc(c.title)}</span>${isBundle ? '' : '<span class="chip add" data-addfield="title">编辑</span>'}</div></div>
-      <div class="field"><label>作品</label><div class="field-values">${chips(c.works, 'works')}</div></div>
+      <div class="field"><label>原作</label><div class="field-values">${chips(c.works, 'works')}</div></div>
       <div class="field"><label>登场人物</label><div class="field-values">${chips(c.characters, 'characters')}</div></div>
       <div class="field"><label>分类标签</label><div class="field-values">${isBundle
-        ? shown.map(t => roChip(t, 'tags')).join('') + `<span class="chip ro-hint">继承自 ${bundleItems.length} 部 · 共 ${tags.length} 个</span>`
-        : shown.map(t => delChip(t, 'tags')).join('') + '<span class="chip add" data-addfield="tags">+</span>'}${tags.length > 8 ? `<span class="chip all" id="toggleTags">${state.showAllTags ? '收起' : '显示全部'}</span>` : ''}</div></div>
+        ? tags.map(t => roChip(t, 'tags')).join('')
+        : shown.map(t => delChip(t, 'tags')).join('') + '<span class="chip add" data-addfield="tags">+</span>'
+          + (tags.length > 8 ? `<button type="button" class="chip all" id="toggleTags">${state.showAllTags ? '收起' : '显示全部'}</button>` : '')}</div></div>
       <div class="field"><label>作者</label><div class="field-values">${chips(c.authors, 'authors')}</div></div>
       <div class="detail-actions">
         ${c.isBundle ? `<button class="btn primary" id="bundlePick" title="按合集编纂顺序从第 1 部读起，读完自动接下一部">顺序播放（共 ${bundleItems.length} 部）</button>
@@ -1215,21 +1203,64 @@ function setupBundleCarousel() {
   const vp = $('#bundleViewport');
   if (!vp) return;
   const range = $('#bundleRange');
+  const maxScroll = () => Math.max(0, vp.scrollWidth - vp.clientWidth);
+  const snapTo = (idx, smooth = true) => {
+    const step = bundleStep() || 1;
+    const target = Math.max(0, Math.min(maxScroll(), idx * step));
+    vp.scrollTo({ left: target, behavior: smooth ? 'smooth' : 'auto' });
+  };
+  // 卡片按住拖动的临时状态
+  let drag = null;
   if (range) {
     // 跟手连续滑动：进度条的值就是滚动比例，不做整卡跳。
     range.oninput = () => {
-      const max = Math.max(0, vp.scrollWidth - vp.clientWidth);
-      vp.scrollLeft = Number(range.value) * max;
+      vp.scrollLeft = Number(range.value) * maxScroll();
       bundleSync();
     };
   }
-  const move = dir => {
-    const step = bundleStep() || vp.clientWidth * 0.8;
-    vp.scrollBy({ left: dir * step, behavior: 'smooth' });
-  };
+  const move = dir => snapTo(Math.round(vp.scrollLeft / (bundleStep() || 1)) + dir);
   const prev = $('#bundlePrev'), next = $('#bundleNext');
   if (prev) prev.onclick = () => move(-1);
   if (next) next.onclick = () => move(1);
+
+  // 按住拖动：像翻卡片一样跟手平移；松手按「力度」（位移或速度）决定扣到下一部还是回原位。
+  vp.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    drag = { x: e.clientX, left: vp.scrollLeft, id: e.pointerId, moved: false,
+      lastX: e.clientX, lastT: performance.now(), vx: 0 };
+  });
+  vp.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x;
+    if (!drag.moved && Math.abs(dx) > 4) {
+      drag.moved = true;
+      vp.classList.add('dragging');
+      try { vp.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+    if (!drag.moved) return;
+    const now = performance.now(), dt = now - drag.lastT;
+    if (dt > 0) drag.vx = (e.clientX - drag.lastX) / dt; // px/ms，正=向右拖=往回翻
+    drag.lastX = e.clientX; drag.lastT = now;
+    vp.scrollLeft = drag.left - dx;
+  });
+  const endDrag = e => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    if (!d.moved) return;
+    state._bundleDragAt = performance.now(); // 拖过就不算点击，避免松手时误进某一部详情
+    const step = bundleStep() || 1;
+    const from = Math.round(d.left / step);
+    // 正数=向左拖=往后翻一部；拖过半张或甩得快都算「拖了一下」。
+    const dragged = (d.left - vp.scrollLeft) / step;
+    let delta = Math.round(dragged);
+    if (!delta && (Math.abs(dragged) > 0.15 || Math.abs(d.vx) > 0.35)) delta = Math.sign(dragged || d.vx);
+    vp.classList.remove('dragging');
+    // 平滑滑到整卡位置：松手后上一部顺势滑出视野（被遮住），而不是「啪」地弹到下一部。
+    snapTo(from + delta);
+  };
+  vp.addEventListener('pointerup', endDrag);
+  vp.addEventListener('pointercancel', endDrag);
+
   // 滚动监听按帧节流，一帧最多同步一次。
   let raf = 0;
   vp.addEventListener('scroll', () => {
@@ -2383,6 +2414,16 @@ document.addEventListener('keydown', e => {
 }, true);
 
 /* ---------------- 设置 / 标签 / 排序 ---------------- */
+/** 无效标签库支持的字段（value 与后端 store 的 META_FIELDS 一致）。 */
+const IGN_FIELDS = [['tags', '分类标签'], ['authors', '作者'], ['characters', '登场人物'], ['works', '原作']];
+function ignFieldLabel(f) { return (IGN_FIELDS.find(x => x[0] === f) || [f, f])[1]; }
+/** 设置页里已设的无效标签：字段名 + 标签 + 解除按钮。 */
+function ignoredTagChips() {
+  const items = state.boot?.ignoredTags || [];
+  if (!items.length) return '<div class="hint" style="margin:0">还没有设置任何无效标签。</div>';
+  return items.map(t => `<span class="chip ign-chip"><b>${esc(ignFieldLabel(t.field))}</b>${esc(t.name)}<button type="button" class="ign-del" data-ignfield="${esc(t.field)}" data-igndel="${esc(t.name)}" title="从无效标签库移除（不再自动清理，下次抓取会重新写回）">×</button></span>`).join('');
+}
+
 function viewSettings() {
   const s = state.boot.settings, dh = habitById(s.defaultHabitId);
   return `<div class="page-head"><h1>设置</h1></div>
@@ -2396,6 +2437,17 @@ function viewSettings() {
     <div class="habit-opts">${HABIT_PAGES.map(([id, , name]) => `<button class="habit-opt ${String(dh.pages) === id ? 'active' : ''}" data-defaulthabitpages="${id}">${name}</button>`).join('')}</div>
     <div class="hint" style="margin:0;font-weight:600;color:#555">阅读方向</div>
     <div class="habit-opts">${HABIT_DIRS.map(([id, name]) => `<button class="habit-opt ${dh.direction === id ? 'active' : ''}" data-defaulthabitdir="${id}">${name}</button>`).join('')}</div>
+  </div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>无效标签库</h2>
+    <div class="hint" style="margin:0 0 10px">有人乱填标签会让作品定位失准。加进来之后，系统会<b>只在该字段内</b>搜索全库同名标签并删除（不区分大小写，不做包含匹配）：例如把「登场人物 · 恶心黄毛」设为无效，只清理各作品的登场人物，不影响分类标签里的同名项。删掉的同时会记住这条，之后自动抓取也不会再写回来。</div>
+    <div class="form-row"><label>添加无效标签</label>
+      <select id="ignField">${IGN_FIELDS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>
+      <input type="text" id="ignName" placeholder="要屏蔽的标签名，如：恶心黄毛" maxlength="60">
+      <button class="btn primary small" id="ignAdd">加入并清理</button></div>
+    <div class="ign-list" id="ignList">${ignoredTagChips()}</div>
+    <div class="form-row" style="margin-top:12px"><label>&nbsp;</label><button class="btn small" id="ignPurge">按清单重新清理全库</button>
+      <span class="hint" id="ignMsg" style="margin:0">已设置 <b>${(state.boot.ignoredTags || []).length}</b> 条</span></div>
   </div>
   <div class="detail-sep"></div>
   <div class="section clip-section"><h2>数据爬取（推荐）</h2>
@@ -3473,7 +3525,7 @@ document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
   if (t.closest('.reader-menu') && !t.closest('button')) return;
-  const btn = t.closest('button,[data-read],[data-recread],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-deltag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readerpreset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage],[data-dupcompare],[data-duprestore],[data-failedrestore],[data-basepreset],[data-bundlepart],[data-bundlegoto],[data-bmove],[data-bremove],[data-badd]');
+  const btn = t.closest('button,[data-read],[data-recread],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-deltag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readerpreset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage],[data-dupcompare],[data-duprestore],[data-failedrestore],[data-basepreset],[data-bundlepart],[data-bundlegoto],[data-bmove],[data-bremove],[data-badd],[data-igndel]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
@@ -3496,7 +3548,6 @@ document.addEventListener('click', async e => {
   }
   if (d.folder) { state.expanded.library = true; return go('folder', { folderPath: d.folder }); }
   if (d.collection) { state.expanded.favorites = true; return go('collection', { collectionId: d.collection }); }
-  if ('recback' in d) return recChainBack();
   if ('back' in d) return goBack();
   if (d.dupcompare) return showDupCompare(d.dupcompare);
   if (d.duprestore) return restoreDupItem(d.duprestore);
@@ -3586,7 +3637,11 @@ document.addEventListener('click', async e => {
   }
   if (d.bundlegoto) return go('detail', { comicId: d.bundlegoto });
   // 从合集详情点分册：允许进那一部自己的详情（fromBundle 标记豁免成员重定向）。
-  if (d.bundlepart) return go('detail', { comicId: d.bundlepart, fromBundle: true });
+  // 刚拖过分册卡片（卡扣切换）时松手会补一次 click，这里吃掉，避免误进某一部。
+  if (d.bundlepart) {
+    if (performance.now() - (state._bundleDragAt || 0) < 400) return;
+    return go('detail', { comicId: d.bundlepart, fromBundle: true });
+  }
   if (d.badd) {
     const dr = state.bundleDraft;
     if (dr && !dr.ids.includes(d.badd)) { dr.ids.push(d.badd); paintBundleChosen(); paintBundleCandidates(); }
@@ -3623,7 +3678,7 @@ document.addEventListener('click', async e => {
   if (d.delreview) { await api(`/api/comics/${state.detail.id}/review/${d.delreview}`, { method: 'DELETE' }); return render(); }
   if (d.deltag) {
     const kind = d.delkind || 'tags';
-    const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '作品' }[kind] || '标签';
+    const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' }[kind] || '标签';
     const yes = await askConfirm('删除' + label,
       `<div style="font-size:13px;color:#666;line-height:1.9">确定要从<b>这部作品</b>删除「${esc(d.deltag)}」这个${label}吗？<br>只影响当前作品，不会删除左栏的标签，也不影响其他作品。</div>`, '确认删除');
     if (!yes) return;
@@ -3647,8 +3702,11 @@ document.addEventListener('click', async e => {
     toast(`已移除 ${r.removed} 部记录`); await bootstrap(); return render();
   }
   if (d.addfield) {
-    const kind = d.addfield, labels = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '作品', title: '作品名', code: '禁漫号' };
-    return promptModal('添加' + labels[kind], labels[kind], '', async v => {
+    const kind = d.addfield, labels = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作', title: '作品名', code: '禁漫号' };
+    // 作品名 / 禁漫号是单值字段，点「改名」是修改而不是追加：预填当前值，标题也用「修改」。
+    const single = kind === 'title' || kind === 'code';
+    const curVal = single ? (state.detail?.[kind] || '') : '';
+    return promptModal((single ? '修改' : '添加') + labels[kind], labels[kind], curVal, async v => {
       if (kind === 'title' || kind === 'code') await api(`/api/comics/${state.detail.id}/meta`, { method: 'POST', body: { [kind]: v } });
       else {
         const cur = state.detail[kind] || [];
@@ -3661,6 +3719,40 @@ document.addEventListener('click', async e => {
     await api('/api/shelf-tags', { method: 'POST', body: { tag: v } });
     await bootstrap(); toast('标签已添加');
   });
+  // 无效标签库：加入即清理全库对应字段，并登记排除，抓取不会写回。
+  if (btn.id === 'ignAdd') {
+    const field = $('#ignField').value, name = ($('#ignName').value || '').trim();
+    if (!name) { $('#ignName').focus(); return toast('请先填写要屏蔽的标签名'); }
+    btn.disabled = true;
+    try {
+      const r = await api('/api/ignored-tags', { method: 'POST', body: { field, name } });
+      await bootstrap();
+      toast(r.removed
+        ? `已加入「${r.label}」无效标签「${name}」：从 ${r.comics} 部作品中删除 ${r.removed} 处`
+        : `已加入「${r.label}」无效标签「${name}」：全库没有命中，无需清理`);
+    } catch (e) { toast('添加失败：' + e.message); }
+    finally { btn.disabled = false; }
+    return;
+  }
+  if (d.igndel !== undefined) {
+    const field = d.ignfield, name = d.igndel;
+    if (!confirm(`把「${ignFieldLabel(field)} · ${name}」从无效标签库移除？\n\n已删掉的标签不会自动恢复；该作品下次抓取时会重新写入这个标签。`)) return;
+    try {
+      await api('/api/ignored-tags?field=' + encodeURIComponent(field) + '&name=' + encodeURIComponent(name), { method: 'DELETE' });
+      await bootstrap(); toast('已解除：' + name);
+    } catch (e) { toast('解除失败：' + e.message); }
+    return;
+  }
+  if (btn.id === 'ignPurge') {
+    btn.disabled = true;
+    try {
+      const r = await api('/api/ignored-tags/purge', { method: 'POST' });
+      await bootstrap();
+      toast(r.removed ? `重新清理完成：${r.comics} 部作品共删除 ${r.removed} 处` : '重新清理完成：全库没有命中');
+    } catch (e) { toast('清理失败：' + e.message); }
+    finally { btn.disabled = false; }
+    return;
+  }
   if (btn.id === 'delComic') return deleteComic(state.detail.id, state.detail.title);
   if (btn.id === 'addBtn') return openAddMenu();
   if (btn.id === 'avatarBtn') return go('profile');
@@ -3775,7 +3867,7 @@ function clipFieldList(meta) {
   const rows = [
     ['作品名', meta.title], ['禁漫号', meta.albumId],
     ['分类标签', (meta.tags || []).join('、')], ['作者', (meta.authors || []).join('、')],
-    ['登场人物', (meta.characters || []).join('、')], ['作品（角色出处）', (meta.works || []).join('、')],
+    ['登场人物', (meta.characters || []).join('、')], ['原作（角色出处）', (meta.works || []).join('、')],
     ['简介', meta.description], ['发布日期', meta.publishDate]
   ];
   return rows.filter(([, v]) => v && String(v).trim()).map(([k, v]) =>
@@ -3792,7 +3884,7 @@ function showClipResult(r) {
     `<div class="clip-result">
       <div class="clip-ok-head"><b>${esc(c.title || m.title || '已导入')}</b>
         <span class="clip-badge">${esc(r.matchedBy || '')}${r.clearedFailed ? ' · 已移出失败库' : ''}</span></div>
-      <div class="hint" style="margin:0 0 10px">实际写回：${k.tags || 0} 个分类标签 · ${k.authors || 0} 位作者 · ${k.characters || 0} 位登场人物 · ${k.works || 0} 个作品出处。下面是这次从页面里解析到的内容：</div>
+      <div class="hint" style="margin:0 0 10px">实际写回：${k.tags || 0} 个分类标签 · ${k.authors || 0} 位作者 · ${k.characters || 0} 位登场人物 · ${k.works || 0} 个原作。下面是这次从页面里解析到的内容：</div>
       <div class="clip-fields">${clipFieldList(m)}</div>
       ${logHtml}
       <div class="hint" style="margin:10px 0 0">想连续导入就别关这个窗口：切到浏览器复制下一部，回来再按一次 ${esc(hotkeyLabel(actionKey('hotkeyImportMeta')))}，结果会累计在下面。</div>
@@ -4035,9 +4127,18 @@ let searchTimer;
 $('#searchInput').addEventListener('input', e => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
-    state.q = e.target.value.trim();
-    state.view = state.q ? 'search' : 'library';
-    renderNav(); render();
+    const q = e.target.value.trim();
+    // 已经停在搜索结果页：只换关键词，不重复压栈（否则每敲一个字都进一次历史）。
+    if (state.view === 'search') {
+      if (!q) return go('library'); // 清空关键词 = 退出搜索
+      state.q = q; updateHash(); renderNav(); render();
+      return;
+    }
+    if (!q) return; // 不在搜索页又没有关键词：什么都不做
+    // 必须走 go()：压入导航历史、清掉推荐阅读链、更新 hash。
+    // 之前这里直接改 state.view，导致详情→另一部→搜索→再点作品后，
+    // 「返回」会跳过搜索界面（栈里没有它）并残留上一条阅读链。
+    go('search', { q });
   }, 220);
 });
 document.addEventListener('keydown', e => {

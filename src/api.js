@@ -92,6 +92,7 @@ function bootstrapPayload() {
         })),
         collections: collectionsPayload(),
         shelfTags: store.shelfTags,
+        ignoredTags: store.ignoredTags,
         facets: store.facets(),
         user: store.data.user,
         settings: store.settings,
@@ -135,6 +136,7 @@ function batchStatus() {
     errors: batchFetch.errors.slice(-5), startedAt: batchFetch.startedAt,
     aborted: batchFetch.aborted || '', canceled: batchFetch.canceled,
     scope: batchFetch.scope || 'pending',
+    purged: batchFetch.purged || 0,
     current: batchFetch.current || '', recent: batchFetch.recent.slice(-6),
     elapsedMs, speed: Number(speed.toFixed(2)), etaSec: remaining,
     pending: batchPending().length, failedPending: batchFailedTargets().length, listFile: FAILED_LIST_FILE,
@@ -143,7 +145,7 @@ function batchStatus() {
   };
 }
 function startBatch(targets, scope = 'pending') {
-  Object.assign(batchFetch, { running: true, total: targets.length, done: 0, updated: 0, failed: 0, markedFailed: 0, errors: [], startedAt: nowISO(), startedMs: Date.now(), aborted: '', canceled: false, cancelRequested: false, scope, current: '', recent: [] });
+  Object.assign(batchFetch, { running: true, total: targets.length, done: 0, updated: 0, failed: 0, markedFailed: 0, purged: 0, errors: [], startedAt: nowISO(), startedMs: Date.now(), aborted: '', canceled: false, cancelRequested: false, scope, current: '', recent: [] });
   runBatchFetch(targets).catch(e => {
     batchFetch.running = false;
     batchFetch.errors.push({ error: e.message || '批量抓取异常' });
@@ -195,7 +197,13 @@ async function runBatchFetch(targets) {
   const flush = force => {
     if (force || Date.now() - lastSaveAt >= 1500) { store.save(); lastSaveAt = Date.now(); }
   };
-  const finish = () => { batchFetch.current = ''; batchFetch.running = false; flush(true); };
+  const finish = () => {
+    batchFetch.current = ''; batchFetch.running = false;
+    // 抓取会把网站标签重新写进作品（新记录没有 excludedMeta 保护），收尾统一清一次。
+    const p = store.purgeIgnoredAll();
+    batchFetch.purged = p.removed;
+    flush(true);
+  };
   for (const c of targets) {
     // 每部之间检查一次取消请求：不打断正在进行的单个请求，但不会再抓下一部。
     if (batchFetch.cancelRequested) {
@@ -1249,8 +1257,11 @@ async function handle(req, res, u) {
       error: archives.filter(a => a.status === 'error').length,
       duplicate: archives.filter(a => a.status === 'duplicate').length,
       nocode: archives.filter(a => a.status === 'nocode').length, items: archives };
+    // 新入库的作品立刻按无效标签库清一次（黑名单对新增内容同样生效）。
+    const purged = store.purgeIgnoredAll();
+    if (purged.removed) store.save();
     return sendJson(res, 200, { added: added.length + arc.ok + arc.failed, skipped: skipped.length + arc.duplicate,
-      entries: added, conflicts: skipped, root, archives: arc });
+      entries: added, conflicts: skipped, root, archives: arc, purged: purged.removed });
   }
 
   /** 刷新书库：重新扫描已添加的根目录，发现新作品并同步已有作品的磁盘派生信息。 */
@@ -1373,6 +1384,9 @@ async function handle(req, res, u) {
       if (heal.repairedCovers || heal.promoted || heal.droppedLost) changed = true;
     } catch (e) { result.errors.push('检视库自愈失败：' + e.message); }
 
+    // 新扫进来的作品可能自带无效标签（老记录没有 excludedMeta 保护），统一清一次。
+    const purged = store.purgeIgnoredAll();
+    if (purged.removed) { changed = true; result.purged = purged.removed; }
     if (changed) store.save(); // 整批只写一次盘
     // 封面统一走 /thumb 按需生成（列表分页已对当前页优先生成），
     // 不再因刷新就把全库 2500+ 部排进高优队列，避免刷完仍持续吃磁盘 I/O 造成卡顿。
@@ -1671,6 +1685,36 @@ async function handle(req, res, u) {
   if (p === '/api/shelf-tags' && method === 'DELETE') {
     store.removeShelfTag(String(u.searchParams.get('tag') || ''));
     return sendJson(res, 200, { shelfTags: store.shelfTags });
+  }
+
+  // 无效标签库：加一条 → 立刻按字段把全库同名字段值清掉，并记住排除，抓取不会写回。
+  if (p === '/api/ignored-tags' && method === 'POST') {
+    const field = String(body.field || '').trim();
+    const name = String(body.name || '').trim();
+    const LABEL = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' };
+    if (!LABEL[field]) return sendJson(res, 400, { error: '字段类型无效' });
+    if (!name) return sendJson(res, 400, { error: '标签不能为空' });
+    if (name.length > 60) return sendJson(res, 400, { error: '标签过长（最多 60 字）' });
+    const key = name.toLowerCase();
+    if (!store.ignoredTags.some(t => t.field === field && t.name.trim().toLowerCase() === key)) {
+      store.data.ignoredTags.push({ field, name, createdAt: nowISO() });
+    }
+    const r = store.purgeIgnoredTag(field, name);
+    store.save();
+    return sendJson(res, 200, { items: store.ignoredTags, comics: r.comics, removed: r.removed, field, label: LABEL[field] });
+  }
+  if (p === '/api/ignored-tags' && method === 'DELETE') {
+    const field = String(u.searchParams.get('field') || '').trim();
+    const name = String(u.searchParams.get('name') || '').trim();
+    store.releaseIgnoredTag(field, name);
+    store.save();
+    return sendJson(res, 200, { items: store.ignoredTags });
+  }
+  // 全库重新清理一遍：新增书库、批量抓取之后可以手动跑，清掉后来混进来的无效标签。
+  if (p === '/api/ignored-tags/purge' && method === 'POST') {
+    const r = store.purgeIgnoredAll();
+    store.save();
+    return sendJson(res, 200, { items: store.ignoredTags, comics: r.comics, removed: r.removed });
   }
 
   // 网络代理：查看/应用设置。应用后立刻对 Chromium 网络栈生效，无需重启。

@@ -421,11 +421,13 @@ function applyMetadata(comic, meta, source, options = {}) {
     if (!Array.isArray(meta[key])) continue;
     // 抓错页面时标签/作者会被别人的数据污染，写入前再洗一遍（来源可能是插件、手工传入）。
     let clean = cleanList(meta[key], lim[key][0], lim[key][1]);
-    const banned = new Set((excluded[key] || []).map(String));
-    if (banned.size) clean = clean.filter(x => !banned.has(String(x)));
+    // 排除清单按「去空格 + 小写」比对：网站返回的大小写/空格变体同样会被挡住。
+    const bannedKey = x => String(x).trim().toLowerCase();
+    const banned = new Set((excluded[key] || []).map(bannedKey));
+    if (banned.size) clean = clean.filter(x => !banned.has(bannedKey(x)));
     if (excluded[key] && excluded[key].length) {
       // 即使本次抓到的全是用户删掉的项，也按空处理，不能靠「洗成空就跳过」把它们带回来。
-      const kept = cleanList([...(comic[key] || []), ...clean], lim[key][0], lim[key][1]).filter(x => !banned.has(String(x)));
+      const kept = cleanList([...(comic[key] || []), ...clean], lim[key][0], lim[key][1]).filter(x => !banned.has(bannedKey(x)));
       comic[key] = kept;
       continue;
     }

@@ -140,7 +140,9 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .card-cover img{width:100%;height:100%;object-fit:cover;display:block;-webkit-user-drag:none;user-select:none}
 .card-cover .ph{height:100%;display:flex;align-items:center;justify-content:center;color:#ccc;font-size:12px}
 /* 合集封面：一摞书，第一话在最前，后面的逐张露出边缘；外层仍是普通 card-cover，尺寸不变 */
-.bundle-stack{position:absolute;inset:0;background:#eceff3;overflow:hidden}
+/* 合集堆叠层单独成层（z-index:0），否则内部封面的 z-index 会串到父级层叠上下文，
+   把收藏 / 删除 / 详情按钮压在下面，导致鼠标悬停时看不到、也点不到。 */
+.bundle-stack{position:absolute;inset:0;z-index:0;background:#eceff3;overflow:hidden}
 .bundle-stack .bundle-sheet{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover;border-radius:2px;box-shadow:-2px 2px 5px rgba(0,0,0,.28)}
 .bundle-stack .sheet-4{transform:translate(14%,-14%) scale(.86);z-index:1}
 .bundle-stack .sheet-3{transform:translate(10.5%,-10.5%) scale(.89);z-index:2}
@@ -150,14 +152,15 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .bundle-badge{position:absolute;left:4px;bottom:4px;z-index:6;background:rgba(20,20,20,.72);color:#fff;font-size:10px;line-height:16px;padding:0 6px;border-radius:9px;letter-spacing:.3px}
 .card.bundle .card-title::before{content:'合集';display:inline-block;margin-right:5px;padding:0 4px;font-size:10px;line-height:15px;vertical-align:1px;color:#fff;background:var(--accent);border-radius:2px}
 /* 控件尺寸以卡片宽度为基准等比缩放（1cqw = 卡片宽度的 1%，基准卡片 136px） */
-.card-detail{position:absolute;right:4.4cqw;bottom:4.4cqw;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:8.1cqw;color:#666;padding:2.2cqw 4.4cqw;opacity:0;transition:opacity .15s}
+.card-detail{position:absolute;right:4.4cqw;bottom:4.4cqw;z-index:3;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:8.1cqw;color:#666;padding:2.2cqw 4.4cqw;opacity:0;transition:opacity .15s}
 .card:hover .card-detail{opacity:1}
 .card-detail:hover{color:var(--accent);border-color:var(--accent)}
-.card-fav{position:absolute;right:22.8cqw;top:4.4cqw;width:14.7cqw;height:14.7cqw;line-height:12.5cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
-.card:hover .card-fav,.card-fav.on{opacity:1}
+/* 普通状态只显示封面：三个操作按钮一律 hover 才出现，收藏状态靠爱心本身是实心红心区分。 */
+.card-fav{position:absolute;right:22.8cqw;top:4.4cqw;z-index:3;width:14.7cqw;height:14.7cqw;line-height:12.5cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
+.card:hover .card-fav{opacity:1}
 .card-fav.on{color:#e05561;border-color:#f3c9cd}
 .card-fav:hover{color:#e05561;border-color:#e05561}
-.card-del{position:absolute;right:4.4cqw;top:4.4cqw;width:14.7cqw;height:14.7cqw;line-height:13.2cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
+.card-del{position:absolute;right:4.4cqw;top:4.4cqw;z-index:3;width:14.7cqw;height:14.7cqw;line-height:13.2cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
 .card:hover .card-del{opacity:1}
 .card-del:hover{color:#d9534f;border-color:#d9534f}
 .card.selectable{cursor:default}
@@ -186,12 +189,17 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .bundle-parts{margin:0}
 .bundle-parts-head{display:flex;align-items:baseline;gap:10px;font-size:14.5px;font-weight:600;margin-bottom:12px;color:var(--foreground);flex-wrap:wrap}
 .bundle-parts-head .hint{font-weight:400;font-size:12.5px}
-.bundle-part-viewport{display:flex;gap:14px;overflow-x:auto;overflow-y:hidden;padding:2px 2px 12px;scrollbar-width:none}
+/* 分册横向滑动：跟手连续拖，松手再平滑扣到整卡（见 app.js 的 endDrag），
+   不做 CSS 强制吸附 —— mandatory 会让松手瞬间「啪」地跳过去，手感很生硬。 */
+.bundle-part-viewport{display:flex;gap:14px;overflow-x:auto;overflow-y:hidden;padding:2px 2px 12px;scrollbar-width:none;
+  -webkit-user-select:none;user-select:none;cursor:grab}
+.bundle-part-viewport.dragging{cursor:grabbing}
+.bundle-part-viewport.dragging .bundle-part{transform:none!important}
 .bundle-part-viewport::-webkit-scrollbar{display:none}
 .bundle-part{flex:0 0 clamp(180px,calc((100% - 14px) / 2),340px);min-width:0;text-align:left;background:#fff;border:1px solid var(--line);border-radius:10px;padding:0;cursor:pointer;overflow:hidden;transition:transform .12s,border-color .12s,box-shadow .12s}
 .bundle-part:hover{transform:translateY(-3px);border-color:var(--accent);box-shadow:0 6px 18px rgba(0,0,0,.12)}
 .bundle-part .bp-cover{position:relative;display:block;width:100%;aspect-ratio:136/186;background:#f2f2f2;overflow:hidden}
-.bundle-part .bp-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.bundle-part .bp-cover img{width:100%;height:100%;object-fit:cover;display:block;-webkit-user-drag:none;pointer-events:none}
 .bundle-part .bp-ph{display:flex;align-items:center;justify-content:center;width:100%;height:100%;color:#aaa;font-size:13.5px}
 .bundle-part .bp-no{position:absolute;left:10px;top:10px;min-width:32px;height:32px;line-height:32px;text-align:center;border-radius:50%;background:var(--accent);color:#fff;font-size:15px;font-weight:600;padding:0 8px;box-shadow:0 2px 8px rgba(0,0,0,.22)}
 .bundle-part .bp-text{display:block;padding:12px 13px 14px}
@@ -231,6 +239,12 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 /* 详情页标题栏：右侧常驻一个醒目的收藏按键 */
 .detail-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0 0 14px}
 .detail-head .detail-title{margin:0;min-width:0;word-break:break-word}
+.detail-head-actions{display:flex;align-items:center;gap:10px;flex:none}
+/* 作品名即标题：改名入口做成轻量文字按钮，与收藏按钮并排 */
+.detail-edit-title{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid #e2e2e2;border-radius:20px;
+  padding:7px 14px;font-size:13px;line-height:1;color:#8a8a8a;background:#fff;cursor:pointer;white-space:nowrap;
+  font-family:inherit;transition:color .15s,border-color .15s,background .15s}
+.detail-edit-title:hover{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
 .detail-fav{flex:none;display:inline-flex;align-items:center;gap:7px;border:1px solid #ddd;border-radius:20px;
   padding:8px 18px;font-size:14px;line-height:1;color:#777;background:#fff;cursor:pointer;white-space:nowrap;
   transition:color .15s,border-color .15s,background .15s,box-shadow .15s}
@@ -253,10 +267,18 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .chip-del:hover{color:#c0392b}
 .chip.add{color:#999;border-style:dashed;cursor:pointer}
 .chip.add:hover{color:var(--accent);border-color:var(--accent)}
-.chip.all{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
-/* 合集标签继承自成员：只读提示，没有边框按钮感 */
-.chip.ro-hint{border-color:transparent;background:transparent;color:#a9a9a9;font-size:12px;padding-left:2px;cursor:default}
+/* 现在是真的按钮（button），要抹掉浏览器默认字体/内边距，保持和 chip 一致 */
+.chip.all{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);
+  font-family:inherit;font-size:13px;line-height:1.3;cursor:pointer}
 .detail-actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center;margin:18px 0}
+/* 设置页「无效标签库」：一条一个 chip，字段名做前缀，右侧常驻删除按钮 */
+.ign-list{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 0 120px;min-height:28px;align-items:center}
+.ign-chip{display:inline-flex;align-items:center;gap:7px;font-size:13px;padding:4px 6px 4px 10px;border:1px solid #e8d7d7;
+  border-radius:3px;color:#8a5a5a;background:#fdf7f7;line-height:1.3}
+.ign-chip b{font-weight:600;color:#b0726f;font-size:11.5px;padding:1px 6px;border-radius:2px;background:#f6e6e6;white-space:nowrap}
+.ign-del{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:0;
+  border-radius:50%;background:transparent;color:#c98f8c;font-size:14px;line-height:1;cursor:pointer;font-family:inherit}
+.ign-del:hover{background:#f0dede;color:#c0392b}
 .path-btn{color:var(--text)}
 .path-btn:hover{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
 .btn{border:1px solid #ddd;border-radius:3px;padding:7px 14px;font-size:13px;color:#666;background:#fff}
@@ -473,7 +495,10 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 @media(max-width:1340px){.detail.has-bundle{grid-template-columns:minmax(240px,300px) minmax(0,1fr);gap:28px}.detail-parts{grid-column:1/-1}
   /* 分册占满整行时按 4 张一屏排，避免两张巨大卡片右侧留空。 */
   .bundle-part{flex-basis:clamp(180px,calc((100% - 42px) / 4),320px)}}
-@media(max-width:820px){.detail{grid-template-columns:1fr;gap:24px}.detail.has-bundle{grid-template-columns:1fr}.detail-cover{max-width:300px}.top-actions .tool span,.sep-chevron{display:none}}
+@media(max-width:820px){.detail{grid-template-columns:1fr;gap:24px}.detail.has-bundle{grid-template-columns:1fr}.detail-cover{max-width:300px}.top-actions .tool span,.sep-chevron{display:none}
+.ign-list{margin-left:0}}
+/* 窄屏标题栏：按钮不挤压标题，收藏只留爱心 */
+@media(max-width:560px){.detail-head{gap:10px}.detail-edit-title{padding:7px 11px;font-size:12px}.detail-head-actions{gap:8px}.detail-fav{padding:7px 12px}.detail-fav span:not(.heart){display:none}}
 
 /* ---------- 设置：阅读背景颜色取色器与方案 ---------- */
 .color-picker{display:grid;grid-template-columns:200px 34px;column-gap:14px;row-gap:14px;width:248px;margin:12px 0}
@@ -692,9 +717,7 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .reader.full.show-top .reader-bar{transform:translateY(0);opacity:1;pointer-events:auto}
 .reader.full.show-bottom .reader-seek,.reader.full.show-bottom .reader-foot{transform:translateY(0);opacity:1;pointer-events:auto}
 
-/* ---- 推荐阅读链：返回上一本 / 一次性返回提示 ---- */
-.detail-back.rec-back{color:var(--accent);margin-right:18px}
-.detail-back.rec-back:hover{color:var(--accent);text-decoration:underline}
+/* ---- 推荐阅读：一次性「返回刚才阅读」提示 ---- */
 .rec-return-hint{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 12px;margin-bottom:12px;
   background:var(--accent-soft);border:1px solid #ffd9ba;border-radius:4px;font-size:12px;color:#7a4a20}
 .rec-return-hint b{color:var(--accent)}

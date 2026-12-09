@@ -9,12 +9,16 @@ const { DEFAULT_HABIT_ID, HABIT_IDS } = require('./habits');
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DATA_FILE = path.join(DATA_DIR, 'library.json');
 
+/** 参与「无效标签库」的元数据字段：只在这四类里按字段精确匹配，不跨字段乱删。 */
+const META_FIELDS = ['tags', 'authors', 'characters', 'works'];
+
 const DEFAULT = () => ({
   version: 1,
   comics: [],
   folders: [],       // 已添加的书库根目录
   collections: [{ id: 'default', name: '默认收藏夹', builtin: true }], // 收藏夹（default 为内置）
   shelfTags: [],     // 左栏用户自建的筛选标签
+  ignoredTags: [],   // 无效标签库：[{ field, name, createdAt }]，添加后立刻从全库对应字段里清除
   readerThemes: [],  // 保存的阅读背景方案
   bookmarks: [],     // 书签：{ id, comicId, page, reason, createdAt, updatedAt }
   user: { name: '本地用户', avatar: '' },
@@ -130,6 +134,10 @@ class Store {
       if (!HABIT_IDS.has(d.settings.defaultHabitId)) d.settings.defaultHabitId = DEFAULT_HABIT_ID;
       if (!Array.isArray(d.readerThemes)) d.readerThemes = [];
       if (!Array.isArray(d.bookmarks)) d.bookmarks = [];
+      // 无效标签库：只保留合法字段名，防止旧数据/手改把清理逻辑带偏。
+      d.ignoredTags = (Array.isArray(d.ignoredTags) ? d.ignoredTags : [])
+        .filter(t => t && META_FIELDS.includes(t.field) && String(t.name || '').trim())
+        .map(t => ({ field: t.field, name: String(t.name).trim(), createdAt: t.createdAt || nowISO() }));
       return d;
     } catch (_) {
       return DEFAULT();
@@ -202,6 +210,84 @@ class Store {
     else this.data.comics.push(comic);
     this.save();
     return this.comic(comic.id);
+  }
+
+  get ignoredTags() { return this.data.ignoredTags || []; }
+
+  /**
+   * 把一个标签加入无效标签库，并立刻从全库对应字段里清掉。
+   * 匹配规则：同字段内 trim + 不区分大小写精确相等（不做包含匹配，避免误删正常标签）。
+   * 被清掉的写法会登记进该作品的 excludedMeta，之后自动抓取不会再写回来。
+   * @returns {{comics:number, removed:number}} 受影响作品数 / 实际删掉的条目数
+   */
+  purgeIgnoredTag(field, name) {
+    if (!META_FIELDS.includes(field)) return { comics: 0, removed: 0 };
+    const key = String(name || '').trim().toLowerCase();
+    if (!key) return { comics: 0, removed: 0 };
+    let comics = 0, removed = 0;
+    for (const c of this.data.comics) {
+      const arr = c[field];
+      if (!Array.isArray(arr) || !arr.length) continue;
+      const drop = arr.filter(x => String(x).trim().toLowerCase() === key);
+      if (!drop.length) continue;
+      c[field] = arr.filter(x => String(x).trim().toLowerCase() !== key);
+      // 记住具体写法（可能有大小写/空格变体），applyMetadata 按字符串精确比对排除。
+      const ex = new Set([...(c.excludedMeta?.[field] || []), ...drop]);
+      c.excludedMeta = c.excludedMeta || {};
+      c.excludedMeta[field] = [...ex];
+      comics++; removed += drop.length;
+    }
+    return { comics, removed };
+  }
+
+  /** 按当前无效标签库把全库重新扫一遍（添加新书库 / 批量抓取后调用，保证不留残渣）。
+   *  单次遍历同时处理所有黑名单条目：按字段归组后逐部比对，避免「每条黑名单扫一遍全库」。 */
+  purgeIgnoredAll() {
+    const byField = new Map();
+    for (const t of this.ignoredTags) {
+      const key = String(t.name || '').trim().toLowerCase();
+      if (!META_FIELDS.includes(t.field) || !key) continue;
+      if (!byField.has(t.field)) byField.set(t.field, new Set());
+      byField.get(t.field).add(key);
+    }
+    if (!byField.size) return { comics: 0, removed: 0 };
+    let comics = 0, removed = 0;
+    for (const c of this.data.comics) {
+      let touched = false;
+      for (const [field, keys] of byField) {
+        const arr = c[field];
+        if (!Array.isArray(arr) || !arr.length) continue;
+        const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
+        if (!drop.length) continue;
+        c[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
+        const ex = new Set([...(c.excludedMeta?.[field] || []), ...drop]);
+        c.excludedMeta = c.excludedMeta || {};
+        c.excludedMeta[field] = [...ex];
+        removed += drop.length; touched = true;
+      }
+      if (touched) comics++;
+    }
+    return { comics, removed };
+  }
+
+  /** 从无效标签库移除一条（只解除限制）；同时撤销它当初写进 excludedMeta 的排除，下次抓取才能重新写回。 */
+  releaseIgnoredTag(field, name) {
+    const key = String(name || '').trim().toLowerCase();
+    const before = this.ignoredTags.length;
+    this.data.ignoredTags = this.ignoredTags.filter(t => !(t.field === field && String(t.name).trim().toLowerCase() === key));
+    if (!META_FIELDS.includes(field) || !key) return before !== this.ignoredTags.length;
+    for (const c of this.data.comics) {
+      const ex = c.excludedMeta?.[field];
+      if (!Array.isArray(ex) || !ex.length) continue;
+      const next = ex.filter(x => String(x).trim().toLowerCase() !== key);
+      if (next.length === ex.length) continue;
+      if (next.length) c.excludedMeta[field] = next;
+      else {
+        delete c.excludedMeta[field];
+        if (!Object.keys(c.excludedMeta).length) delete c.excludedMeta;
+      }
+    }
+    return before !== this.ignoredTags.length;
   }
 
   /** 删除合集/作品后的自愈：
