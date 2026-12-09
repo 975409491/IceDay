@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { nowISO, idFrom } = require('./util');
-const { parseFolderName } = require('./scanner');
+const { parseFolderName, repairTitle } = require('./scanner');
 const { DEFAULT_HABIT_ID, HABIT_IDS } = require('./habits');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -20,7 +20,11 @@ const DEFAULT = () => ({
   user: { name: '本地用户', avatar: '' },
   settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
     readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5,
-    autoReadHotkey: 'Ctrl+Shift+KeyA', defaultHabitId: DEFAULT_HABIT_ID },
+    autoReadHotkey: 'Ctrl+Shift+KeyA', defaultHabitId: DEFAULT_HABIT_ID, bookMode: false,
+    // 通用快捷键面板（hotkeyAutoRead 故意不设默认值：老数据靠 autoReadHotkey 兼容，
+    // 字段不存在与用户主动清除成空串是两种不同状态，见 actionKey()）。
+    hotkeyImportMeta: 'Ctrl+Shift+KeyV', hotkeyFetchMeta: 'Ctrl+Shift+KeyF',
+    hotkeyFullscreen: 'F11', hotkeyBack: 'Alt+ArrowLeft' },
   createdAt: nowISO()
 });
 
@@ -63,19 +67,48 @@ class Store {
   }
 
   /**
-   * 旧版会把「_禁漫号」并进作品名（如「ハメられたがり 5_1496080」）。
-   * 启动时按新约定重解析文件夹名，只修复这类记录，不动手工改过的书名或评分、书评等数据。
+   * 修复旧版抓取/扫描时写进书名的括号标签和禁漫号（如
+   * 「ESTEST个人汉化 C104 超斬開 TER 作品名 オリジナル DL版」）。
+   * 只删除能从文件夹名括号里证实的标签，不动手工改过的书名、评分与书评。
    */
   normalizeTitles() {
     let changed = false;
+    const rows = [];
     for (const c of this.data.comics || []) {
       if (!c.folderName || c.metaSource === 'manual' || typeof c.title !== 'string') continue;
+      const oldTitle = c.title, oldCode = c.code || '';
       const meta = parseFolderName(c.folderName);
-      if (!meta.code || !c.title.includes('_' + meta.code)) continue;
-      if (c.title !== meta.title) { c.title = meta.title; changed = true; }
-      if (c.code !== meta.code) { c.code = meta.code; changed = true; }
+      const fixed = repairTitle(c.title, c.folderName);
+      if (fixed && fixed !== c.title) { c.title = fixed; changed = true; }
+      // 旧版把标题末尾的英文误当编号（Belfast1241322 → FAST1241322），一并纠正。
+      if (meta.code && oldCode !== meta.code && /^[A-Za-z]{1,4}[-_]?\d{4,9}$/.test(oldCode) && /^\d+$/.test(meta.code)) {
+        c.code = meta.code; changed = true;
+      }
+      if (c.title !== oldTitle) rows.push(`${oldTitle} → ${c.title}`);
+      else if (c.code !== oldCode) rows.push(`[禁漫号] ${oldCode} → ${c.code}（${c.title}）`);
+    }
+    if (changed) {
+      this.writeTitleRepairReport(rows);
+      console.log(`[IceDay] 已按命名规则校正 ${rows.length} 个作品名，清单见 data/作品名校正清单.txt`);
     }
     return changed;
+  }
+
+  /** 校正前留一份 JSON 备份，并把改动清单写到 data/作品名校正清单.txt。 */
+  writeTitleRepairReport(rows) {
+    try {
+      fs.copyFileSync(DATA_FILE, DATA_FILE + '.titlefix.bak');
+    } catch (_) {}
+    try {
+      const text = [
+        'IceDay 作品名校正清单',
+        '生成时间：' + nowISO(),
+        `本次校正 ${rows.length} 项。规则：括号内容一律视为标签；括号外文本为作品名；末尾数字为禁漫号。`,
+        '',
+        ...rows
+      ].join('\r\n');
+      fs.writeFileSync(path.join(DATA_DIR, '作品名校正清单.txt'), text, 'utf8');
+    } catch (_) {}
   }
 
   /** 旧版本把文件夹名括号内容当标签；清掉本地来源的这类伪标签，手工/在线来源不动。 */
