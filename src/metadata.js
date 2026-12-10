@@ -4,7 +4,7 @@ const { uniq, nowISO } = require('./util');
 const { pickTitleFromName, repairTitle } = require('./scanner');
 
 // Electron 下用 Chromium 网络栈（自动带系统代理与会话 Cookie），普通 Node 回退内置 fetch。
-// 抓取只走这一条直连通道：不创建隐藏窗口、不启动浏览器调试接口、不改软件自身代理。
+// 站点被 Cloudflare 这类反爬挡在门口（403 / 验证页）时，再借用户已通过验证的浏览器抓一次。
 let electronFetch = null;
 try {
   if (process.versions.electron) {
@@ -255,18 +255,24 @@ const ALBUM_MARK_RE = /album_photo_cover|id=["'](?:book-name|album-name|intro-bl
  */
 function assertAlbumPage(html, wantId) {
   const canonId = albumIdOf(html);
-  if (wantId && canonId && canonId !== wantId) {
-    throw softError(`站点返回的是另一部作品（#${canonId}），禁漫号 ${wantId} 可能已下架或被替换，未填写作品名`);
-  }
   const marked = ALBUM_MARK_RE.test(html);
-  // 仅凭页面里出现 /album/<id> 链接不够（首页的推荐位也会有），必须是详情页结构或自带 canonical 且 id 相符。
-  const identified = !!canonId && (!wantId || canonId === wantId);
-  if (!marked && !identified) {
-    throw softError(wantId
-      ? `站点上没有禁漫号 ${wantId} 的详情页（站点地址可能已更换、页面结构改版或需要登录，并非一定是作品下架），未填写作品名`
-      : '这个页面不是作品详情页，未找到作品名');
+  // 没有详情页结构时，只能靠 canonical 认身份：
+  // canonical 指向别的编号 → 站点明确回的是另一部作品；连 canonical 都没有 → 不是作品页。
+  if (!marked) {
+    if (canonId && wantId && canonId !== wantId) {
+      throw softError(`站点返回的是另一部作品（#${canonId}），禁漫号 ${wantId} 可能已下架或被替换，未填写作品名`);
+    }
+    if (!canonId) {
+      // 连详情页结构都没有：多半是镜像站换了域名 / 路由失效，把任意路径都回成了首页。
+      // 这不是「作品不存在」，必须按站点级失败处理，否则整库作品都会被误标成抓取失败。
+      throw siteError(wantId
+        ? `站点地址返回的不是作品页（镜像域名已更换、路由失效或被反爬页拦截）。请把设置里的站点地址改成浏览器能打开的那个（如 https://18comic.vip）`
+        : '这个页面不是作品详情页，未找到作品名', 502);
+    }
   }
-  return canonId;
+  // 结构齐全但 canonical 是别的编号：18comic 会把旧编号跳到新编号（1167470 → 1167288），
+  // 这是「改号」而不是抓错页。接受它，由调用方用 redirectedFrom 说明，并核对标题。
+  return canonId || wantId || '';
 }
 
 /** 只解析禁漫天堂详情页的中性文本元数据，不读取图片。
@@ -277,7 +283,7 @@ function parse18ComicHtml(html, code, options = {}) {
   if (!html || typeof html !== 'string') return result;
   const head = html.slice(0, 4000);
   if (/<title[^>]*>\s*(?:Just a moment|Attention Required|403 Forbidden)/i.test(head) || /cf-chl-/i.test(head)) {
-    throw siteError('网站触发了安全验证，软件直连拿不到作品页；请在浏览器打开作品页后用剪贴板导入');
+    throw siteError('网站触发了安全验证，软件直连拿不到作品页；请在「设置 → 打开抓取窗口」里过一次验证，或改用数据爬取复制导入');
   }
   const wantId = (String(code || '').trim().match(/^(?:JM)?(\d{5,9})$/i) || [])[1] || '';
   result.albumId = options.lenient ? albumIdOf(html) : assertAlbumPage(html, wantId);
@@ -458,9 +464,65 @@ const BROWSER_HEADERS = {
 };
 
 const CHALLENGE_RE = /Just a moment|cf-challenge|challenge-platform|cf-browser-verification|turnstile|Verifying you are human|Attention Required|安全检查|正在验证/i;
-/** 验证页/错误页绝不能当作品页解析，否则会把别人的名字填进来。 */
+/**
+ * 验证页/错误页绝不能当作品页解析，否则会把别人的名字填进来。
+ */
 function isChallengePage(html) {
   return !html || html.length < 500 || CHALLENGE_RE.test(html.slice(0, 8000));
+}
+
+/**
+ * 站点的「作品不存在」页（/error/album_missing）：这是可信的「没有这部」，
+ * 不是站点故障。抓取窗口过完验证后拿到这一页，就该记入失败库，不该停掉整批。
+ */
+function isAlbumMissingPage(html) {
+  return !!html && /\/error\/album_missing|album_missing/i.test(String(html).slice(0, 60000));
+}
+
+/** 浏览器抓取通道：只在直连被反爬挡住时用，拿不到就静默回退，不影响原有流程。 */
+let cdpMod = null;
+function getCdp() {
+  if (cdpMod === null) {
+    try { cdpMod = require('./browser-cdp'); } catch (_) { cdpMod = false; }
+  }
+  return cdpMod || null;
+}
+/** 软件内抓取窗口（桌面客户端一体方案）：优先用它，不需要调试端口。 */
+let winMod = null;
+function getWinFetch() {
+  if (winMod === null) {
+    try { winMod = require('./fetch-window'); } catch (_) { winMod = false; }
+  }
+  return winMod || null;
+}
+let cdpCooldownUntil = 0; // 外部浏览器没开时别每部作品都去探一遍
+let lastBrowserError = ''; // 抓取窗口最近一次失败原因，便于把「为什么没拿到」写进错误提示
+let browserEnabled = true; // 设置页开关：站点被拦时是否借浏览器抓
+async function browserHtml(url) {
+  if (!browserEnabled) return '';
+  lastBrowserError = '';
+  // 1) 软件内抓取窗口：点一下按钮就有窗口，过完验证一直复用，不需要退出 Chrome 或调试端口。
+  const wf = getWinFetch();
+  if (wf) {
+    try {
+      if (wf.status().available) return (await wf.fetchHtml(url, { waitMs: 25000 })) || '';
+    } catch (e) {
+      // 抓取窗口已经过完验证、站点明确回「没有这部」：这是可信结论，按作品不存在上抛，
+      // 不要退化成站点级失败把整批停掉。
+      if (e && e.soft) throw e;
+      lastBrowserError = (e && e.message) || '抓取窗口不可用';
+    }
+  }
+  // 2) 回退：用户自己用 --remote-debugging-port 启动的 Chrome（浏览器模式 / 老配置）。
+  if (Date.now() < cdpCooldownUntil) return '';
+  const mod = getCdp();
+  if (!mod) return '';
+  try {
+    const st = await mod.status();
+    if (!st.available) { cdpCooldownUntil = Date.now() + 60000; return ''; }
+  } catch (_) { cdpCooldownUntil = Date.now() + 60000; return ''; }
+  try { return (await mod.fetchHtml(url, { waitMs: 25000 })) || ''; }
+  catch (e) { if (e && e.soft) throw e; lastBrowserError = lastBrowserError || (e && e.message) || '外部调试端口抓取失败'; return ''; }
 }
 
 /**
@@ -480,7 +542,7 @@ async function requestHtml(url, base) {
         headers: Object.assign({}, BROWSER_HEADERS, { Referer: base + '/' })
       });
       if (res.status === 403 || res.status === 429) {
-        throw siteError(`站点拒绝了请求（HTTP ${res.status}）：可能触发了安全验证或反爬，请在浏览器打开作品页后用剪贴板导入`, res.status);
+        throw siteError(`站点拒绝了请求（HTTP ${res.status}）：可能触发了安全验证或反爬，请在「设置 → 打开抓取窗口」里过一次验证，或改用数据爬取复制导入`, res.status);
       }
       if (res.status === 404) {
         const err = new Error('页面不存在（HTTP 404）'); err.status = 404; err.soft = true; throw err;
@@ -488,14 +550,31 @@ async function requestHtml(url, base) {
       if (!res.ok) throw siteError(`网站返回 HTTP ${res.status}`, res.status);
       const html = await res.text();
       if (isChallengePage(html)) {
-        throw siteError('站点返回的是安全验证页，软件直连拿不到作品页；请在浏览器打开作品页后用剪贴板导入', 403);
+        throw siteError('站点返回的是安全验证页，软件直连拿不到作品页；请在「设置 → 打开抓取窗口」里过一次验证，或改用数据爬取复制导入', 403);
       }
       return html;
     } catch (e) {
       lastErr = e;
       if (e.name === 'AbortError') lastErr = siteError(`请求超时（${REQUEST_TIMEOUT_MS / 1000} 秒）：站点不可达或网络不通`, 408);
-      // 明确被站点拒绝/页面不存在时，重试没有意义。
-      if ([403, 404, 429].includes(lastErr.status)) throw lastErr;
+      // 断网 / 代理（梯子）断开时 DNS 或连接会直接失败：这类错误重试也没用，
+      // 立即按站点级失败抛出，让批量抓取马上停下，而不是每部都空等三遍重试。
+      const netCode = (e && e.code) || (e && e.cause && e.cause.code) || '';
+      if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(netCode)) {
+        lastErr = siteError(`网络不可用（${netCode}）：代理或网络连接可能已断开，请检查后重试`, 503);
+        lastErr.noRetry = true;
+      }
+      // 明确被站点拒绝/页面不存在/网络硬失败时，重试没有意义。
+      if ([403, 404, 429].includes(lastErr.status) || lastErr.noRetry) {
+        // 被 Cloudflare 这类反爬挡在门口：软件直连拿不到，改用软件内抓取窗口取一次。
+        if (lastErr.status === 403 || lastErr.status === 429) {
+          const viaBrowser = await browserHtml(url);
+          if (viaBrowser) return viaBrowser;
+          if (lastBrowserError) {
+            lastErr = siteError(`${lastErr.message}；抓取窗口也没拿到：${lastBrowserError}`, lastErr.status);
+          }
+        }
+        throw lastErr;
+      }
       if (attempt < MAX_ATTEMPTS - 1) await sleep(1000 * (attempt + 1));
     } finally { clearTimeout(timer); }
   }
@@ -536,8 +615,28 @@ async function tryOneBase(raw, base, settings) {
   if (wantId) {
     try {
       const html = await requestHtml(base + '/album/' + wantId, base);
+      // 站点自己说「没有这部」（错误页）：不必再解析，直接按搜不到处理。
+      if (isAlbumMissingPage(html)) {
+        throw softError(`站点上搜不到禁漫号 ${wantId}（站点返回作品不存在提示页），未填写作品名`);
+      }
+      // parse18ComicHtml 内部会校验「这页到底是不是作品详情页」：
+      // 200 但只是镜像首页（换域名/路由失效）时会抛站点级错误，不再落到下面判成「搜不到」。
       const meta = parse18ComicHtml(html, raw);
-      if (meta.title || meta.tags.length) return meta;
+      if (meta.title || meta.tags.length) {
+        // 站点把旧编号跳到新编号（1167470 → 1167288）：记下来，并把记录里的编号更新成站点当前编号。
+        if (wantId && meta.albumId && String(meta.albumId) !== String(wantId)) {
+          meta.redirectedFrom = wantId;
+          meta.code = meta.albumId;
+        }
+        return meta;
+      }
+      // 页面确实是作品页（有封面/标题结构），但标题和标签都提不出来：
+      // 这不是「站点上没有这部」，别再用「搜不到」误导用户。
+      if (meta.albumId) {
+        const err = new Error(`作品页已打开（编号 ${meta.albumId}），但页面里没有标题和标签可提取；可能这部作品没填标签，或站点页面改版`);
+        err.partial = true; // 算这一部失败，但不停整批、也不当站点故障
+        throw err;
+      }
     } catch (e) {
       // 404 / 业务错误：记下原因，再用站内搜索按禁漫号精确兜底；其余（站点级）换下一个地址。
       if (e.soft || e.status === 404) { /* 继续搜索兜底 */ }
@@ -549,7 +648,18 @@ async function tryOneBase(raw, base, settings) {
     ? tpl.replace(/\{code\}/g, encodeURIComponent(raw))
     : tpl + encodeURIComponent(raw));
   const searchHtml = await requestHtml(searchUrl, base);
-  const links = [...searchHtml.matchAll(/href=["']\/album\/(\d+)/gi)].map(m => m[1]);
+  // 搜索页也被站点导到「作品不存在」页：同样是可信的搜不到，不是镜像故障。
+  if (isAlbumMissingPage(searchHtml)) {
+    throw softError(wantId
+      ? `站点上搜不到禁漫号 ${wantId}（搜索页也提示作品不存在），未填写作品名`
+      : '未找到对应作品，请检查禁漫号或站点地址');
+  }
+  // 结果链接有相对（/album/1）和绝对（https://域名/album/1）两种写法，都要认。
+  const links = [...searchHtml.matchAll(/href=["'](?:https?:\/\/[^"']*?)?\/album\/(\d+)/gi)].map(m => m[1]);
+  // 一整页搜索结果里一个作品链接都没有：说明拿到的根本不是搜索页（换域名 / 改版 / 反爬页）。
+  if (!links.length) {
+    throw siteError(`站点地址 ${base} 的搜索页没有返回任何作品链接（镜像域名可能已更换或页面改版），请更新站点地址`, 502);
+  }
   // 只有搜索结果里的禁漫号与目标完全一致才认；绝不拿「第一条结果」顶替，那正是失联作品被乱填名字的根源。
   const hit = wantId ? (links.includes(wantId) ? wantId : '') : (links[0] || '');
   if (!hit) {
@@ -568,6 +678,7 @@ async function tryOneBase(raw, base, settings) {
  */
 async function fetchOnline(code, settings = {}, options = {}) {
   if (!options.force && !settings.onlineMetadata) return null;
+  browserEnabled = settings.browserFetch !== false;
   const raw = String(code || '').trim();
   if (!raw) {
     if (options.strict) throw new Error('缺少禁漫号');
@@ -583,11 +694,12 @@ async function fetchOnline(code, settings = {}, options = {}) {
       siteFailure = true;
     } catch (e) {
       errors.push(base + '：' + (e.message || '请求失败'));
-      if (!e.soft) siteFailure = true;
+      // 只有真正的站点级故障才熔断整批：作品不存在（soft）与「页面打开了但没内容可提」（partial）都不算。
+      if (!e.soft && !e.partial) siteFailure = true;
     }
   }
   if (options.strict) {
-    const err = new Error(errors.join('；') + '。可在设置里更换站点地址，或粘贴页面 HTML 提取');
+    const err = new Error(errors.join('；') + (siteFailure ? '。可在设置里更换站点地址，或粘贴页面 HTML 提取' : '。'));
     // 区分「站点整体不可达」与「单个禁漫号搜不到」，供批量抓取决定是否中止整批。
     err.siteFailure = siteFailure;
     throw err;

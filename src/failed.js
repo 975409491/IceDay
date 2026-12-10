@@ -98,8 +98,10 @@ function writeFailureList() {
   return LIST_FILE;
 }
 
-/** 批量抓取失败后调用：只打标记归到虚拟失败栏，文件夹留在原处。 */
-function markFailed(ids, reason) {
+/** 批量抓取失败后调用：只打标记归到虚拟失败栏，文件夹留在原处。
+ *  opts.deferred = true 时不立刻落盘/重写名单 —— 批量抓取一部一部失败，逐部写 3MB 的
+ *  library.json 会明显拖慢进度；交给调用方在 flush / 收尾时统一写一次。 */
+function markFailed(ids, reason, opts = {}) {
   const wanted = new Set((ids || []).map(String));
   const marked = [], failed = [];
   for (const c of store.comics.filter(x => wanted.has(String(x.id)))) {
@@ -114,7 +116,7 @@ function markFailed(ids, reason) {
       failed.push({ id: c.id, title: c.title, error: e.message });
     }
   }
-  if (marked.length) { store.save(); writeFailureList(); }
+  if (marked.length && !opts.deferred) { store.save(); writeFailureList(); }
   return { marked, failed, listFile: LIST_FILE };
 }
 

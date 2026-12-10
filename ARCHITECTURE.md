@@ -1,0 +1,534 @@
+# IceDay 系统架构与接口文档
+
+> 适用版本：当前工作树（基于 `0.33.0`，含尚未发布的新增功能）。最后整理：2026-12-10。
+>
+> 这份文档面向后续开发者与 AI 协作者：先讲**系统怎么分层**，再讲**数据长什么样**，然后按**业务链路**把功能串起来，最后给出**完整接口清单**与**开发约定**。
+> 不需要先读完全部源码；遇到某个功能时，从「功能链路」找到入口，再回到「接口表」查参数和副作用即可。
+
+---
+
+## 0. 快速索引（AI 协作必读）
+
+| 想做什么 | 先看哪里 |
+| --- | --- |
+| 加一个前端页面 / 改交互 | §4 前端架构 → §5.9 导航与分页 → `public/app.js` 的 `state` / `render()` / 事件委托 |
+| 加一个 HTTP 接口 | §3 后端架构 → §7 接口总表 → `src/api.js` 的 `handle()` |
+| 改数据字段 / 默认值 | §2 数据模型 → `src/store.js` 的 `DEFAULT()` / `normalize*()` |
+| 改阅读器 / 翻页 / 书签 | §5.7 阅读链路 → `public/app.js` 的 `reader` / `show()` / `animateBookFlip()` / `src/habits.js` |
+| 改合集逻辑 | §5.4 合集链路 → `src/store.js#withBundleTags()` / `src/api.js` 的 `createBundle/editBundle/dissolveBundle/autoBundleFor` |
+| 改标签逻辑 | §5.5 标签体系 → `src/store.js#renameTag/suggestTags/purgeIgnored*` / `/api/tags/*` |
+| 改抓取 / 反爬 | §5.2 元数据链路 → `src/metadata.js` / `src/fetch-window.js` / `src/browser-cdp.js` / `src/proxy.js` |
+| 查某个接口的参数 | §7 按业务域分组的接口表 |
+| 避免踩坑 | §8 开发约定与已知边界（尤其是沙箱测试不要写真实数据） |
+
+---
+
+## 1. 系统总览
+
+### 1.1 运行形态
+
+IceDay 是**本地单机**漫画书库与阅读器，无账号、无云端、无内置内容，所有数据只存在用户机器。
+
+两种启动方式：
+
+| 方式 | 入口 | 说明 |
+| --- | --- | --- |
+| 桌面客户端（默认） | `desktop/main.js` → `server.start(0)` | Electron 窗口，`port=0` 由系统分配空闲端口，避免冲突；窗口启动最大化，关闭时按当前操作弹确认 |
+| 浏览器调试 | `server.js` | `http://127.0.0.1:17820`，可用 `PORT=xxxx` 覆盖 |
+
+两者复用同一套 HTTP 服务与前端页面，区别只在 Electron 额外提供原生文件夹选择、资源管理器定位、内置抓取窗口等能力。
+
+### 1.2 启动链路
+
+```
+start.bat / npm start
+  └─ desktop/main.js
+       ├─ 单实例锁 requestSingleInstanceLock()
+       ├─ server.start(0)  ── 创建 http 服务，绑定 127.0.0.1:<动态端口>
+       │    └─ src/api.js#handle()   ── 所有 /api/* 请求
+       ├─ BrowserWindow 加载 http://127.0.0.1:<port>
+       ├─ 页面就绪后 applyProxy(store.settings.proxy)（只影响联网抓取，不影响本地页面）
+       └─ 关闭窗口时执行 JS 钩子 window.__iceDayExitState() 判断未完成操作
+```
+
+服务端在加载 `src/api.js` 时还会做启动自愈：`sanitizeAppRoot()` 防止把程序目录当书库，`adoptOrphans()` 处理检视库孤儿，失败库 `ensureFolder()` 等。
+
+### 1.3 技术栈与约束
+
+- Node.js 18+，零第三方运行时依赖（HTTP 服务手写）。
+- 前端：原生 HTML/CSS/JS，无构建步骤；`public/app.js` 单文件状态机。
+- Electron 仅用于桌面壳与原生能力；浏览器模式下相关接口返回「仅桌面客户端可用」。
+- 所有图片从本地磁盘读取；列表用 `/thumb` 缩略图，详情阅读用 `/media` 原图。
+- 数据文件：`data/library.json`；缩略图缓存：`data/thumbs/`；回收站：`delete/`；重复检视库：`duplicates/`；失败库：`failed/`（具体以 `src/failed.js` 的 `FAILED_DIR` 为准）。
+
+### 1.4 分层数据流
+
+```
+磁盘文件夹 ──scanRoot()──> entry ──comicFromEntry()/enrich()──> comic 记录 ──> library.json
+                                                                    │
+                                                          withBundleTags() 读时派生
+                                                                    ↓
+                                HTTP /api/*  ──publicComic()──> JSON ──> app.js state ──> view*() ──> DOM
+                                                                    ↑
+用户操作 ──事件委托──> api() POST ──> store.upsertComic() / 业务模块 ──┘
+```
+
+关键原则：**磁盘是真相源，library.json 是索引与用户数据；合集标签、失败库状态、失联状态都是派生物理状态或标记，不复制文件。**
+
+---
+
+## 2. 核心数据模型
+
+### 2.1 `data/library.json` 顶层结构
+
+定义于 `src/store.js#DEFAULT()`：
+
+```js
+{
+  version: 1,
+  comics: [],          // 所有作品记录（含合集、失败件、检视库件、失联件）
+  folders: [],         // 已添加书库：{ path, name, level, isDuplicates?, isFailed? }
+  collections: [],     // 收藏夹，内置 default
+  shelfTags: [],       // 左栏「我的标签」
+  ignoredTags: [],     // 无效标签库：[{ field, name, createdAt }]
+  readerThemes: [],    // 阅读背景方案：[{ id, name, color, createdAt }]
+  bookmarks: [],       // [{ id, comicId, page, reason, createdAt, updatedAt }]
+  user: { name, avatar },
+  settings: { ... },   // 见 2.4
+  createdAt
+}
+```
+
+### 2.2 comic 记录字段
+
+一条 `comics[]` 记录大致包含：
+
+| 字段 | 含义 |
+| --- | --- |
+| `id` | 由文件夹路径/名称派生的稳定 ID；改名时尽量保留，避免引用失效 |
+| `title` / `folderName` / `path` / `folderRoot` | 展示名、磁盘文件夹名、绝对路径、所属书库根 |
+| `code` | 禁漫号（支持 `JM123456` / 纯数字 / 下划线约定） |
+| `cover` / `pageCount` / `chapters` | 封面文件路径、页数、章节分组（由 `scanRoot()/collectPages()` 派生） |
+| `tags` / `authors` / `characters` / `works` | 四类元数据；无效标签与排除表按字段精确作用 |
+| `description` / `uploader` / `publishDate` | 抓取/粘贴导入的文本字段 |
+| `metaSource` | `local`（文件夹解析）/ `online` / `html` / `manual` / `bundle` |
+| `metaFetchedAt` / `metaUpdatedAt` | 抓取与手工编辑时间；批量抓取据此跳过 |
+| `excludedMeta` | `{ tags: [], authors: [], ... }`，用户手动删过的字段值，抓取时不再写回 |
+| `favorite` / `collectionId` | 是否收藏、所属收藏夹（缺省 `default`） |
+| `rating` / `reviews[]` | 评分与书评；只有已发表书评的评分进高分榜 |
+| `progress` / `lastRead` | 阅读进度（0-based 页索引）与最后阅读时间；阅读历史据此生成 |
+| `habitId` | 本部作品单独设置的阅读习惯；未偏离默认时不存 |
+| `shelfTags` | 作品级自建标签字段 |
+| `lost` / `lostAt` | 磁盘文件夹消失后的失联标记 |
+| `inFailed` / `failedReason` | 抓取失败库标记与原因；文件仍在原书库 |
+| `inDuplicates` / `duplicateOf` / `duplicateHandled` | 检视库标记、正主 ID、已处理标记 |
+| `isBundle` / `bundleIds[]` / `inBundleId` | 合集标记、成员 ID 列表、成员所属合集 ID |
+| `archiveImported` | 压缩包导入件，失败库重抓成功后据此把文件夹改名为正确作品名 |
+
+### 2.3 合集的派生规则
+
+- 合集是一条 `isBundle=true` 的虚拟 comic；成员原样保留，只设 `inBundleId=合集.id`，磁盘文件不动。
+- `store.withBundleTags(c)` 在**读取时**把成员的 `tags/authors/characters/works` 取并集，并注入内置标签 `合集`，写时不落盘。
+- 因此合集标签、作者、人物、原作会随成员元数据/成员增减实时变化；详情页展示、标签云、筛选、搜索、相似推荐都调用它。
+- 合集标签可编辑：`POST /api/comics/:id/bundleMeta` 把增删改同步到**该合集内每一部分册**：
+  - `add`：没有的补上；
+  - `remove`：有的删掉，并登记 `excludedMeta` 防抓取写回；
+  - `rename`：有旧值的换成新值，**没有旧值的也补上新值**，并去重。
+- 解散合集只清标记与合集记录，成员回到书库。
+
+### 2.4 settings 关键字段
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `perRow` | 8 | 每行本数 2–12，决定分页容量与封面大小 |
+| `historyLimit` | 50 | 阅读历史条数，前后端同规则钳到 1–500，非法值回 50 |
+| `readerBg` / `readerBgEnabled` / `readerThemeId` | `#1c1c1c` / false / '' | 阅读背景与当前方案 |
+| `defaultHabitId` | `1-ltr` | 默认阅读习惯，指向 `src/habits.js` 的 6 种组合 |
+| `autoReadInterval` / `autoReadHotkey` | 5 / `Ctrl+Shift+KeyA` | 自动阅读间隔与快捷键 |
+| `hotkey*` | 见 `DEFAULT()` | 导入元数据、抓取、全屏、返回等快捷键，按 `e.code` 组合校验 |
+| `bookMode` | false | 书卷模式开关 |
+| `browserFetch` | true | 站点拦截时是否借软件内抓取窗口 |
+| `autoBundle` | true | 抓取到同系列/同作品多版本时自动成集 |
+| `onlineMetadata` / `metadataProvider` / `metadataBaseUrl` / `metadataSearchPath` | 见 `DEFAULT()` | 在线元数据配置，站点地址可填多个 |
+| `proxy` | '' | `off` / `auto` / `system` / `http://host:port` |
+
+### 2.5 状态标记之间的关系
+
+```
+visibleComics() = !inBundleId && !inFailed
+queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
+失联 lost：文件夹不在磁盘，隐藏于正常视图，数据保留，可从回收站还原
+失败 inFailed：文件夹还在原书库，只从书库视图移到失败栏，搜索/标签仍可命中
+检视 inDuplicates：实体文件夹在 duplicates/，正主并行展示，可还原/删除/替换/成集
+```
+
+---
+
+## 3. 后端架构（`src/api.js`）
+
+### 3.1 请求分发
+
+`server.js` 的统一入口：
+
+```
+/api/*  → api.handle(req, res, url)
+/media  → api.serveMedia(res, url)      原图，按 id 找 path，受 allowedRoots() 白名单保护
+/thumb  → api.serveThumb(res, url)      220px 缩略图，缺失时按需生成
+其它 GET → public/ 静态文件
+异常 → sendJson(res, 500, { error: e.message })
+```
+
+`api.handle()` 内是**平铺的顺序匹配**，没有中间件框架。匹配顺序有意义：静态路径（如 `/api/comics/move`）必须放在动态 `/api/comics/:id` 之前。
+
+### 3.2 响应约定
+
+- 成功：`sendJson(res, 200, body)`；业务失败多为 `400 { error }`，缺失 `404`，批量冲突 `409`。
+- 前端 `api()` 把 `!r.ok` 转成 `throw new Error(j.error || '请求失败 <status>')`，所以后端只要给 `error` 就能在界面上显示。
+- 无鉴权；服务只绑定 `127.0.0.1`。
+
+### 3.3 性能与缓存设计
+
+| 机制 | 位置 | 说明 |
+| --- | --- | --- |
+| `store.comic(id)` 惰性 Map 索引 | `src/store.js` | 约 20x 查找提速；`upsertComic()` 失效索引 |
+| `facets/stats` 按 `_rev` 缓存 | `src/store.js` | 数据不变不重算标签云与统计 |
+| `queryCache` 按 `_rev + 查询条件` 缓存 | `src/api.js` | 翻页/切视图不重排 2500+ 条 |
+| `saveSoon()` 节流写盘 | `src/store.js` | 阅读进度高频写只改内存，1.2s 后合并落盘；关 reader 时 `/api/flush` 立即落盘 |
+| `alignedRanges()` 整行分页 | `src/api.js` | 页码按「列数 × 行数」切，除末页外都是整行 |
+| `queueThumbs()` 缩略图异步队列 | `src/thumbs.js` | 当前页优先生成，不阻塞列表响应 |
+| 批量抓取合并落盘 | `src/api.js#runBatchFetch` | 每 1.5s 写一次，结束强写；失败名单收尾统一重写 |
+
+---
+
+## 4. 前端架构（`public/app.js`）
+
+### 4.1 全局状态 `state`
+
+单文件状态机，核心字段：
+
+- 视图：`view / comicId / tag / tagField / q / sort / folderPath / collectionId`
+- 数据：`boot / home / comics / detail / profile / recycle / bookmarks / recommend / failed`
+- 分页：`page / pages / total / pageMemory / pendingResume / restoreScroll`
+- 导航：`backStack[] / recReading / recLast / recReturn`
+- 交互：`selectMode / selectKind / selected / bundleDraft / showAllTags / sidebar`
+- 阅读器：独立在 `reader` 对象与 `readerZoom / autoRead / seqMode` 等模块级变量中。
+
+### 4.2 视图与路由
+
+`location.hash` 支持：
+
+```
+#home  #library  #favorites  #bookmarks  #profile  #settings
+#tag/<field>|<tag>       （field 省略按 tags）
+#detail/<comicId>
+#folder/<encodedPath>
+#collection/<collectionId>
+#recycle  #failed
+```
+
+- 搜索词**不写 hash**，刷新后不会恢复关键词，避免误判。
+- `go(view, extra, noHistory)` 是唯一导航入口：重复导航不压栈；历史里绕回的界面直接截断中间栈；离开详情前拦截未发表书评；分页前后保留页码与滚动位置。
+- `render()` 用 `renderToken` 丢弃过期异步结果；按 `state.view` 分支取数据并 `content.innerHTML = viewXxx()`；末尾统一恢复滚动、插入分页/返回/进度恢复提示、重绘左栏标签。
+
+### 4.3 事件模型
+
+- 全局 `document.addEventListener('click', ...)` 事件委托，`e.target.closest(...)` 匹配带 `data-*` 的元素。
+- **新增可点元素必须把其 `data-*` 加进 selector**，否则会误命中父元素（例如合集标签的 `data-bundledel` / `data-bundleedit` 必须优先于父级 `data-searchtag`）。
+- 弹窗统一走 `modal()/closeModal()/askConfirm()/promptModal()`，`#overlay` 承载。
+- 快捷键在全局 keydown 处理，`hotkey*` 设置按 `e.code` 组合匹配。
+
+### 4.4 阅读器状态机
+
+`openReader(id, page = null, opts = {})`：
+
+- 不传 `page` 时从 `comic.progress` 续读；显式 `0` / `-1` / 书签不受影响。
+- `reader = { comic, index, ... }`；`show(i)` 负责重排与页码更新；`maybeProgress()` 上报 `/api/comics/:id/progress`。
+- 阅读习惯来自 `src/habits.js` 的 6 种组合（`1/2` 页 × `ltr/rtl/down`），作品 `habitId` 优先于 `settings.defaultHabitId`。
+- 两种舞台：
+  - 普通模式：`#rPages` 纵向胶片 / 双页排布，`animateTo()` 平滑滚动，`down` 方向连续滚动。
+  - 书卷模式：`bookMode`，`renderBookStage()` / `animateBookFlip()` 用 6 段关键帧 + `translateZ` 做 3D 翻页；收尾顺序必须是 `done() → remove → cancel`，末段保持 `translateZ(7px)` 防 z-fighting。
+- 自动阅读：`autoRead.on` + 定时器；任何用户操作走 `onAnyUserAction()` 立即停止。
+- 合集顺序播放：`startBundlePlay()` / `seqGo()`，读到末页自动接下一部，退出时回到合集详情。
+
+---
+
+## 5. 功能链路（端到端）
+
+### 5.1 书库添加与刷新
+
+1. 顶栏「+ 添加」→ `openAddMenu()` → 原生对话框 `/api/fs/pick-folder|pick-file` → `importPath()`。
+2. `/api/library/preview` 先扫描给预览与重复冲突清单；用户确认后 `/api/library/add`：
+   - 压缩包先 `archive.extractArchive()` → 抓号 → 抓名 → 重命名 → 入库；
+   - 普通目录 `scanRoot()` → `comicFromEntry()` → 可选 `enrich()` → `store.upsertComic()`；
+   - 回收站同路径回来时恢复原记录；重复按 `skipDuplicates` 跳过或覆盖；入库后清一次无效标签。
+3. `/api/library/refresh`：预建 `byId/byPath/byKey` 索引；认领改名文件夹（`byPath` 防重复记录）；同步页数/封面/章节；磁盘消失的标 `lost`；顺带 `healDuplicates()` 与新转正分册 `autoBundleFor()`；整批只写一次盘。
+
+### 5.2 元数据抓取与失败库
+
+1. 单部：`/api/comics/:id/fetch-metadata` → `fetchOnline(code, settings, {strict,force,retry})`。
+2. 批量：`/api/metadata/batch-fetch` → `startBatch(batchPending())` 或 `startFailedRetry()`；前端轮询 `/api/metadata/batch-status`。
+3. `src/metadata.js` 的 `fetchOnline()`：
+   - 站点地址多候选，成功过的本次运行内优先；
+   - `/album/<code>` 直连 → 失败则站内搜索严格匹配禁漫号 → 再取详情；
+   - 严格校验页面身份：首页冒充详情页、Cloudflare 验证页、站点错误页都不能串名；
+   - 403/429 走 `browserHtml()`：优先软件内 `fetch-window`，回退外部 CDP；
+   - `softError` = 作品确实不存在，`siteError` = 站点整体故障（批量据此熔断）。
+4. 批量状态机：`runBatchFetch()` 记录 `done/updated/failed/markedFailed/bundled/manualSkipped/purged` 等；连续失败用库里近期成功作品探针复核；断网只撤销「未确认」的失败标记；失败库重抓中断按原原因回滚；抓取成功自动 `autoBundleFor()` 成集。
+5. 失败件：`src/failed.js` 只打标记 + 写名单，文件夹留在原库；左栏「抓取失败库」可重抓、查看名单、还原。
+
+### 5.3 重复检视库
+
+1. `sameWork()` 判同名/同号；`sequelInfo()/isSequelPair()` 识别明确分册（第一部/第二部、1/2、第X卷…），分册不判重。
+2. `/api/duplicates` 返回待处理清单与检视库条目；`/api/duplicates/move` 把重复件**移动**到 `duplicates/`（实体文件夹）。
+3. `/api/duplicates/compare` 给出两侧图片数、体积、修改时间、封面、路径等事实；内嵌预览走阅读器同一套逻辑。
+4. 处理动作：
+   - `restore` 移回原书库；
+   - `delete` 确认重复 → 进回收站；
+   - `replace` 反向替换：正主进回收站，移出件接管，用户数据迁移，失败回滚；
+   - `to-bundle` 先转正再与正主成集，正主已在合集则追加为下一分册；
+   - `edit` 改作品名/禁漫号/文件夹名，同步重命名磁盘目录但保留 ID。
+
+### 5.4 合集
+
+- 入口：详情「制作合集」、书库多选「做成合集」、抓取后自动成集、检视库分册转正成集。
+- `createBundle()/editBundle()` 校验至少 2 部、最多 100 部、不能套合集/在检视库/失联；加入失败件先 `releaseFailedMembers()` 移出失败库。
+- `seriesBase()` 归一标题去掉卷/话序号，`autoBundleFor()` 把同系列或完全同名作品自动编集，设置 `autoBundle` 控制。
+- 详情三栏：封面 / 信息 / 分册横向大卡；成员从任何外部入口点击都会重定向到合集主作品页（带 `fromBundle` 豁免）。
+- 标签等元数据读时派生；编辑走 `/api/comics/:id/bundleMeta`，见 §2.3。
+
+### 5.5 标签体系
+
+| 能力 | 入口 | 实现 |
+| --- | --- | --- |
+| 左栏「我的标签」快速添加 | `openTagPicker()` | `/api/shelf-tags`，5×10 网格、搜索、批量选择 |
+| 一键改名 | 标签库「一键修改」 | `/api/tags/rename` → `store.renameTag()`，全库按字段改名、大小写不敏感去重、保留目标写法，同步 shelfTags |
+| 无效标签库 | 标签库「无效标签」/ 设置页 | `/api/ignored-tags` 支持 `names[]`，全库清理并登记 `excludedMeta`，抓取不写回；`releaseIgnoredTag()` 解除 |
+| 相关推荐 | 详情标签字段 `+` 弹窗 | `/api/tags/suggest` → `store.suggestTags()`，以本作其它字段为线索找相似作品，推荐目标字段值；点一下即添加 |
+| 连续添加 | 同上 | 弹窗内点推荐/回车即串行落库，不关闭；普通作品写自身 meta，合集写 bundleMeta |
+| 合集标签编辑 | 合集详情 chip 上 ✎ / × / + | 见 §2.3，同步到所有分册 |
+| 标签筛选 | 左栏标签 / 搜索 | `/api/comics?tag=..&tagField=..`，支持 tags/authors/characters/works/shelfTags |
+
+### 5.6 收藏、删除与回收站
+
+- 收藏：`/api/comics/:id/favorite` 切换；多收藏夹时弹菜单；批量移动 `/api/comics/move`；卡片拖拽到侧栏收藏夹。
+- 删除决策：`askRemove()` 按收藏/非收藏/失联给不同操作；`unfavorite` 只清标记，`recycle` 把文件夹移到 `delete/` 并标失联，`purge-lost` 只移除磁盘已不存在的记录。
+- 回收站：`/api/recycle` 列出条目与孤儿文件夹；`restore` 移回原路径并重扫；`purge` 真删文件与记录，不可撤销。
+
+### 5.7 阅读链路
+
+- 列表卡片点封面 → `openReader()`；详情页「开始阅读 / 继续阅读」按 `progress` 续读；「从头开始」传 `0`；「清空进度」走 `/api/comics/:id/progress {clear:true}`。
+- `/api/comics/:id` 带 `withPages=true` 返回 `pageUrls`；阅读器按习惯分组、渲染、绑定点击/滚轮/按键/缩放/进度条。
+- 书签：`/api/bookmarks` 按作品+页码唯一，写原因；左栏列表可跳转/编辑/删除。
+- 阅读历史：`/api/history` 按 `lastRead` 倒序，排除失联/合集成员，数量由 `historyLimit` 控制；详情页可清空进度，清后自动离开历史。
+- 推荐阅读链：`/api/comics/:id/recommendations` 按共同标签排序；从推荐进阅读，退出时返回刚才那本详情，并提供一次性「返回刚才阅读」提示。
+
+### 5.8 设置与个人中心
+
+- 设置页：显示名、每行本数、默认习惯、快捷键面板、无效标签库、阅读背景与方案、书库管理（重命名/层级/顺序/属性/移动/移除）、代理、站点地址、批量抓取、重复检测、失联清理。
+- 保存设置走 `/api/settings`，校验 `defaultHabitId`、`autoReadInterval`、`historyLimit` 与所有 `hotkey*`；保存后 `bootstrap(true)` 保持滚动位置。
+- 个人中心：`/api/profile` 汇总收藏、书评、统计；统计只算可见作品，但书评保留失联作品的。
+
+### 5.9 导航、分页与返回
+
+- 所有列表页（本地库/收藏夹/收藏夹子项/书库/标签/搜索/书签/回收站/失败库/历史）统一分页。
+- 容量：`列数 × floor(100 / 列数)`；后端 `alignedRanges()` 保证除末页外整行；前端 `pager()` 居中显示「上一页 / 第 x/y 页 / 跳转 / 下一页」。
+- `pageMemory` 按视图键记住页码；主动切页询问是否恢复，返回（含浏览器后退）直接恢复。
+- `backStack` 记录视图、查询词、分组、页码与滚动位置；重复导航与绕圈导航会去重/截断，避免「返回」来回跳。
+
+---
+
+## 6. 非 API 路由
+
+| 路径 | 处理 | 说明 |
+| --- | --- | --- |
+| `/` 与静态资源 | `server.js#serveStatic` | 从 `public/` 读 `index.html` / `app.js` / `styles.css` / `icon.png` |
+| `/media?p=<绝对路径>` | `api.serveMedia` | 原图；`allowedRoots()` 限制在已添加书库与已入库作品目录内 |
+| `/thumb?id=<comicId>` | `api.serveThumb` | 缩略图；无缓存时按需生成 220px jpg，失败回退原图 |
+
+---
+
+## 7. HTTP 接口总表
+
+约定：所有接口前缀 `/api`；`GET` 参数在 query，`POST` 参数为 JSON body（除特别说明）；返回 `sendJson` 的 JSON。
+
+### 7.1 启动、首页与设置
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| GET | `/api/bootstrap` | — | 书库树、收藏夹、shelfTags、ignoredTags、facets、user、settings、readerThemes、bookmarks、readerHabits、stats |
+| POST | `/api/flush` | — | 节流中的进度立即落盘；`{flushed}` |
+| GET | `/api/home` | `pool=<id,id,...>` 可选 | `topRated / newlyAdded / favorites / random`；随机池缓存，仅刷新时换 |
+| GET | `/api/profile` | — | `user / favorites / reviews / stats` |
+| POST | `/api/settings` | 任意 `settings` 字段 | 校验后 `Object.assign(store.settings, body)` 并保存 |
+| POST | `/api/user` | `name / avatar` | 更新本地用户资料并保存 |
+| GET | `/api/reader-themes` | — | `{themes}` |
+| POST | `/api/reader-themes` | `name, color(#RRGGBB)` | 同名覆盖，返回 `{themes, theme}` |
+| DELETE | `/api/reader-themes?id=` | `id` | 删除方案；若正在用则清空 `readerThemeId` |
+| POST | `/api/reader-themes/apply` | `id` | 写入 `readerBg/readerBgEnabled/readerThemeId` |
+
+### 7.2 作品列表与详情
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| GET | `/api/comics` | `q, tag, tagField, tagMode, author, favorite, collection, folder, sort, page, limit, cols` | 过滤排序；无 `page` 返回全量；有 `page` 按整行分页并返回 `page/pages/limit/total/failedCount/items`，当前页优先生成缩略图 |
+| GET | `/api/comics/:id` | — | 详情；合集附 `bundleItems`，成员附 `bundleInfo`；`withPages=true` 内部才带 `pageUrls` |
+| DELETE | `/api/comics/:id` | — | 移除记录（含合集/引用清理），不删磁盘 |
+| GET | `/api/comics/:id/recommendations` | `limit` | 按共同分类标签推荐；无共同标签时 `fallback:true` 并随机抽可见作品；返回 `sharedCount/sharedTags/similarity/fallback` |
+| POST | `/api/comics/move` | `ids[], collectionId` | 批量移动到收藏夹，仅已收藏且未失联 |
+| POST | `/api/comics/batch-delete` | `ids[]` | 批量移除记录 |
+| POST | `/api/comics/unfavorite` | `ids[]` | 批量取消收藏 |
+| POST | `/api/comics/recycle` | `ids[]` | 批量移入回收站（实体文件夹移动到 `delete/`） |
+| POST | `/api/comics/reveal` | `id` | 系统文件管理器定位作品文件夹（仅桌面） |
+| POST | `/api/comics/purge-lost` | `ids[]` 或 `all=true` | 只清「磁盘已消失」的失联记录 |
+
+#### 作品子操作：`POST /api/comics/:id/<what>`
+
+| `what` | body | 作用 |
+| --- | --- | --- |
+| `rate` | `score` | 0–5 星，草稿星不落库，发表书评才生效 |
+| `review` | `text, score?` | 新增书评；带 score 时同步评分 |
+| `favorite` | `value?, collectionId?` | 切换/设置收藏与收藏夹；失联不可收藏 |
+| `like` | `value?` | 喜欢标记 |
+| `meta` | `tags/authors/characters/works[]`, `title/code/description/uploader`, `excludedMeta` | 手工编辑元数据；删掉的值登记排除，加回则解除；`metaSource='manual'` |
+| `bundleMeta` | `field, op(add/remove/rename), value 或 from/to` | **仅合集**：同步修改所有分册，见 §2.3 |
+| `progress` | `page` 或 `clear=true` | 0-based 页索引 + `lastRead`；节流写盘 |
+| `refresh` | — | 重扫页数/章节/封面 |
+| `shelfTag` | `tag, remove?` | 作品级 shelfTags 增删 |
+| `habit` | `habitId` | 本部阅读习惯；空串恢复默认 |
+| `fetch-metadata` | — | 单部抓取；成功后可自动成集，返回 `codeNote/bundleNote` |
+
+`DELETE /api/comics/:id/review/:reviewId`：删除书评；删完最后一条时评分归零。
+
+### 7.3 合集
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| POST | `/api/bundles` | `ids[], title?` | 新建合集；失败件自动移出失败库，`message` 说明数量 |
+| POST | `/api/bundles/edit` | `id, ids[], title?` | 编辑成员/标题，重建标签快照 |
+| POST | `/api/bundles/dissolve` | `id` | 解散，成员回书库 |
+| GET | `/api/bundles/:id/members` | — | 成员列表带 `order` |
+| GET | `/api/bundles/candidates` | `q, except, self, limit` | 可加入合集的候选；排除失联/检视库/其它合集成员 |
+
+### 7.4 书签、回收站、阅读历史
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| GET | `/api/bookmarks` | — | `{items}`，按创建时间倒序，附作品快照 |
+| POST | `/api/bookmarks` | `comicId, page, reason` 或 `id, reason` | 新增/覆盖（同作品同页唯一）或改原因 |
+| DELETE | `/api/bookmarks?id=` | `id` | 删除书签 |
+| GET | `/api/recycle` | — | 回收站条目 + 孤儿文件夹 |
+| POST | `/api/recycle/restore` | `ids[]` | 还原文件夹并重扫，清除失联 |
+| POST | `/api/recycle/purge` | `ids[]`（空=全部） | 彻底删除，不可撤销 |
+| GET | `/api/history` | — | 最近阅读，排除 `lastRead` 空/失联/合集成员，`limit` 来自设置 |
+
+### 7.5 抓取失败库
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| GET | `/api/failed/list` | — | 失败件列表与原因 |
+| GET | `/api/failed/status` | — | 计数状态 |
+| POST | `/api/failed/restore` | `ids[]` | 清失败标记，回到待抓取 |
+| POST | `/api/failed/open` | — | 在系统文件管理器定位失败名单（仅桌面） |
+| POST | `/api/failed/open-list` | — | 打开失败名单文件（仅桌面） |
+| POST | `/api/failed/retry` | `ids?[]` | 只重抓失败库；中断原样回滚 |
+
+### 7.6 书库与文件系统
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| POST | `/api/fs/browse` | `path` | 目录浏览 |
+| POST | `/api/fs/pick-folder` / `/api/fs/pick-file` | — | Electron 原生选择对话框 |
+| POST | `/api/library/preview` | `path` | 扫描预览、重复冲突、压缩包列表 |
+| POST | `/api/library/add` | `path, skipDuplicates?, overwrite?, onlineMetadata?, extractArchives?, html?` | 压缩包解压 + 扫描入库 + 恢复失联 + 清无效标签 |
+| POST | `/api/library/refresh` | — | 重扫所有书库，返回 `scanned/added/updated/restored/lost/skipped/healedCovers/promoted/purged/errors` |
+| POST | `/api/library/reorder` | `items[{path,level}]` 或 `paths[]` | 侧栏顺序与层级持久化 |
+| POST | `/api/library/rename` | `path, name` | 只改显示名 |
+| POST | `/api/library/level` | `path, level` | 一级/二级切换 |
+| POST | `/api/library/info` | `path` | 占用空间、真实名、作品数、层级 |
+| POST | `/api/library/reveal` | `path` | 资源管理器定位书库（仅桌面） |
+| POST | `/api/library/move` | `path, parent` | 实体移动书库并同步所有作品路径，失败回滚 |
+| POST | `/api/library/remove` | `path` | 移除书库与记录，不碰磁盘 |
+| POST | `/api/library/remove-missing` | — | 一键清磁盘已消失的书库与记录 |
+
+### 7.7 重复检视库
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| GET | `/api/duplicates` | — | `pending/pendingCount/items/count/duplicatesDir` |
+| GET | `/api/duplicates/status` | — | 纯内存计数，不扫描 |
+| GET | `/api/duplicates/list` | — | 轻量清单（比对弹窗秒开） |
+| GET | `/api/duplicates/compare?id=` | `id` | 两文件夹事实对比 |
+| POST | `/api/duplicates/fetch` | `code` 或 `html` | 只查询正确作品名，不写库 |
+| POST | `/api/duplicates/edit` | `id, title?, code?, folderName?` | 改元数据并同步重命名磁盘目录 |
+| POST | `/api/duplicates/heal` | — | 自愈检视库，新转正分册自动成集 |
+| POST | `/api/duplicates/delete` | `ids[]` | 确认重复 → 进回收站 |
+| POST | `/api/duplicates/move` | `ids[]` | 移入检视库 |
+| POST | `/api/duplicates/restore` | `ids[]` | 误判纠正，移回原书库 |
+| POST | `/api/duplicates/to-bundle` | `id, title?` | 转正后与正主成集/追加分册 |
+| POST | `/api/duplicates/replace` | `id` | 反向替换正主，用户数据迁移，失败回滚 |
+| POST | `/api/duplicates/open` | — | 打开检视库文件夹（仅桌面） |
+
+### 7.8 收藏夹与标签
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| POST | `/api/collections` | `name` | 新建收藏夹 |
+| POST | `/api/collections/rename` | `id, name` | 重命名 |
+| DELETE | `/api/collections?id=` | `id` | 删除；其中作品回默认夹 |
+| POST | `/api/shelf-tags` | `tag` | 新增左栏自建标签 |
+| DELETE | `/api/shelf-tags?tag=` | `tag` | 删除 |
+| POST | `/api/ignored-tags` | `field, name` 或 `names[]` | 登记无效标签 + 全库清理 + `excludedMeta` 排除 |
+| DELETE | `/api/ignored-tags?field=&name=` | `field, name` | 解除无效，并撤对应排除 |
+| POST | `/api/ignored-tags/purge` | — | 全库再清一遍无效标签 |
+| POST | `/api/tags/rename` | `field, from[], to` | 全库按字段改名、去重、同步 shelfTags |
+| POST | `/api/tags/suggest` | `comicId, field, limit` | 相关标签推荐，最多 30 |
+
+### 7.9 代理、抓取任务与浏览器窗口
+
+| 方法 | 路径 | 主要参数 | 返回 / 副作用 |
+| --- | --- | --- | --- |
+| GET | `/api/proxy/status` | — | 当前代理与系统探测结果 |
+| POST | `/api/proxy/apply` | `proxy` | 校验并应用到 Electron 网络栈，保存设置 |
+| POST | `/api/proxy/test` | `url?, timeout?` | 连通性探测 |
+| GET | `/api/browser/status` | — | 内置抓取窗口优先，回退外部 CDP；附 `enabled` |
+| POST | `/api/browser/open` | `url?` | 打开软件内抓取窗口 |
+| POST | `/api/browser/close` | — | 关闭抓取窗口 |
+| GET | `/api/metadata/batch-status` | — | 批量状态、速度、ETA、失败数、跳过数 |
+| POST | `/api/metadata/batch-fetch` | `scope?=failed, ids?` | 启动批量抓取；重复启动 409 |
+| POST | `/api/metadata/batch-cancel` | — | 请求取消，当前这部完成后停 |
+| POST | `/api/metadata/clipboard` | 见 `importFromClipboard()` | 读剪贴板 HTML，识别作品并写回 |
+| POST | `/api/metadata/import` | `id, html` | 粘贴页面 HTML 离线导入到指定作品 |
+
+---
+
+## 8. 开发约定与已知边界
+
+### 8.1 版本与发布
+
+- 当前 `package.json` 仍是 `0.33.0`；**只有用户明确说「升版本」时才升**。
+- 日常改代码/修 bug：不改版本号、不写 CHANGELOG、不提交、不推送。
+- 升版本时统一同步 5 处版本串：`package.json`、`package-lock.json`（顶层与 `packages.""`）、`server.js` 启动日志、`public/app.js` 文件头与设置页、`README.md`；补 CHANGELOG → 跑相关专项验证 → 提交/打 tag/Release → 同步 GitHub。
+
+### 8.2 测试纪律
+
+- 开发阶段不启动客户端、不跑历史测试集；验证用 `node --check`、CSS 括号平衡、纯 Node 沙箱。
+- 升版本时只跑「改动模块 → 对应专项脚本」+ 一次关键冒烟；旧断言被新需求推翻就直接改断言。
+- **重要教训**：沙箱验证不要 `require('./src/store.js')` 后调用 `upsertComic()/save()` 等真实方法——`upsertComic()` 内部会 `store.save()` 覆盖 `data/library.json`。要用纯假对象，或先备份数据文件。2026-12-10 曾因此误写 4 条测试数据，已从运行中的客户端内存导出 2536 条恢复。
+- 沙箱里的作品数据必须带 `metaSource`（如 `'online'`），否则 `normalizeLocalTags()` 会清空 tags，造成假失败。
+
+### 8.3 接口/前端改动检查清单
+
+1. 新增 `data-*` 可点元素 → 同步更新 `app.js` 全局 click 的 selector。
+2. 新增后端 action（如 `bundleMeta`）→ 同步更新 `api.js` 的正则白名单，否则分支永远不可达。
+3. 新增视图 → 同步 `applyHash()` 白名单、`render()` 分支、`PAGED_VIEWS`、`renderNav()` 计数。
+4. 涉及排序字段 → 先 `String(v ?? '')` 再 `localeCompare`，避免历史数据缺字段导致整页 500。
+5. 涉及合集元数据 → 记住标签是读时派生，写要落到分册或 `bundleMeta`。
+6. 涉及文件移动/删除 → 先确认目标不在程序目录，失败要回滚，用户数据按 ID 迁移。
+
+### 8.4 已知边界
+
+- 在线元数据适配器依赖站点结构，站点改版可能失效；建议配合手动录入/HTML 导入。
+- 章节子目录会展平成一条阅读序列，暂无独立卷管理。
+- `cbz/cbr/cb7` 未做内部页解析，压缩包入库依赖外部解压工具。
+- 单用户本地 JSON，无云同步与账号体系；尚未打包单文件 exe。
+- 浏览器模式下原生对话框、资源管理器定位、抓取窗口不可用，相关接口会返回明确错误。
