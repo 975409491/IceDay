@@ -632,21 +632,29 @@ class Store {
     this.save();
   }
 
-  /** All distinct tags & authors collected from comic metadata（按版本号缓存，数据不变则直接复用）。 */
+  /** 四类元数据的去重视图（按版本号缓存）：分类标签 / 作者 / 登场人物 / 原作。
+   *  标签库按字段切换时用；无效标签在任何字段都不进入候选。 */
   facets() {
     if (this._facetsCache && this._facetsRev === this._rev) return this._facetsCache;
-    const tags = new Map();
-    const authors = new Map();
+    const buckets = { tags: new Map(), authors: new Map(), characters: new Map(), works: new Map() };
     for (const c of this.data.comics) {
       if (c.lost || c.inBundleId || c.inFailed) continue; // 失联/合集成员/失败件不计入标签云
       // 合集的标签是成员并集，标签云与筛选要按继承后的结果计数。
       const cc = this.withBundleTags(c);
-      for (const t of cc.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
-      for (const a of cc.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
+      for (const field of Object.keys(buckets)) {
+        for (const v of cc[field] || []) {
+          if (this.isIgnoredTag(field, v)) continue;
+          const map = buckets[field];
+          map.set(v, (map.get(v) || 0) + 1);
+        }
+      }
     }
+    const sorted = map => [...map.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || String(a.name ?? '').localeCompare(String(b.name ?? '')));
     this._facetsCache = {
-      tags: [...tags.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || String(a.name ?? '').localeCompare(String(b.name ?? ''))),
-      authors: [...authors.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || String(a.name ?? '').localeCompare(String(b.name ?? '')))
+      tags: sorted(buckets.tags), authors: sorted(buckets.authors),
+      characters: sorted(buckets.characters), works: sorted(buckets.works)
     };
     this._facetsRev = this._rev;
     return this._facetsCache;

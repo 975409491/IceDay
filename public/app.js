@@ -1636,28 +1636,34 @@ async function openAddTagModal(field) {
  *  右下角四个操作按钮统一处理选中项：新建标签 / 无效标签 / 一键修改 / 取消。
  *  没选中任何标签时，新建标签与无效标签退化为使用搜索框里输入的标签名。 */
 function openTagPicker() {
-  const ignored = new Set((state.boot?.ignoredTags || [])
-    .filter(t => t.field === 'tags').map(t => String(t.name || '').trim().toLowerCase()));
-  // 无效标签按定义不该再出现在任何列表里；设置页的「无效标签库」仍可查看/解除。
-  const all = (state.boot?.facets?.tags || [])
-    .map(t => ({ name: String(t.name || ''), count: Number(t.count) || 0 }))
-    .filter(t => t.name && !ignored.has(t.name.trim().toLowerCase()));
-  const added = new Set((state.boot?.shelfTags || [])
-    .map(t => String(t).toLowerCase()).filter(t => !ignored.has(t)));
+  const PICK_FIELDS = [['tags', '分类标签'], ['authors', '作者'], ['characters', '登场人物'], ['works', '原作']];
+  const shelf = new Set((state.boot?.shelfTags || []).map(t => String(t).toLowerCase()));
   const perPage = 50; // 5 列 × 10 行
-  const pick = { page: 1, q: '', sel: new Set(), batch: false };
+  const pick = { field: 'tags', page: 1, q: '', sel: new Set(), batch: false };
+  let ignored = new Set(), all = [];
+  // 切换字段时重取该类型的候选；无效标签在任何字段都不出现（设置页仍可查看/解除）。
+  const rebuild = () => {
+    ignored = new Set((state.boot?.ignoredTags || [])
+      .filter(t => t.field === pick.field).map(t => String(t.name || '').trim().toLowerCase()));
+    all = (state.boot?.facets?.[pick.field] || [])
+      .map(t => ({ name: String(t.name || ''), count: Number(t.count) || 0 }))
+      .filter(t => t.name && !ignored.has(t.name.trim().toLowerCase()));
+  };
+  rebuild();
   const filtered = () => {
     const q = pick.q.trim().toLowerCase();
     return q ? all.filter(t => t.name.toLowerCase().includes(q)) : all;
   };
 
   modal('标签库', `
-    <div class="form-row"><label>搜索标签</label><input type="text" id="tagPickSearch" placeholder="筛选标签；没选中时也可直接输入标签名"></div>
+    <div class="form-row"><label>搜索标签</label><input type="text" id="tagPickSearch" placeholder="筛选当前类型的标签；没选中时也可直接输入标签名"></div>
+    <div class="tag-pick-types" id="tagPickTypes">${PICK_FIELDS.map(([v, l]) =>
+      `<button type="button" class="tag-type ${pick.field === v ? 'on' : ''}" data-field="${v}">${l}</button>`).join('')}</div>
     <div class="tag-pick-grid" id="tagPickGrid"></div>
     <div class="tag-pick-foot"><span id="tagPickInfo"></span><span class="spacer"></span>
       <button class="btn" id="tagPickPrev">上一页</button><button class="btn" id="tagPickNext">下一页</button></div>
     <div class="tag-pick-rename" id="tagPickRename" hidden><label>改成</label><input type="text" id="tagPickTo" placeholder="新标签名"><button class="btn primary small" id="tagPickRenameOk">确认修改</button></div>
-    <div class="hint" id="tagPickHint">默认点一个标签只选它自己；点「批量选择」后可连续多选；「全选」会选中当前筛选结果里的全部标签。大小写不同的标签互不干扰。</div>`,
+    <div class="hint" id="tagPickHint">先选标签类型再搜索；默认点一个只选它自己，「批量选择」进入多选，「全选」选中当前筛选结果。大小写不同的标签互不干扰，无效标签/改名/清理都作用于当前类型。</div>`,
     `<span class="spacer"></span><button class="btn" id="tagPickCreate">新建标签</button><button class="btn" id="tagPickIgnore">无效标签</button><button class="btn" id="tagPickRenameBtn">一键修改</button><button class="btn" data-close>取消</button>`,
     false, '<button class="btn small" id="tagPickBatch">批量选择</button><button class="btn small" id="tagPickAll">全选</button>');
 
@@ -1670,12 +1676,13 @@ function openTagPicker() {
       ? slice.map(t => {
         const key = t.name.toLowerCase(), on = pick.sel.has(t.name);
         const marks = [];
-        if (added.has(key)) marks.push('已收藏');
+        if (pick.field === 'tags' && shelf.has(key)) marks.push('已收藏');
         if (ignored.has(key)) marks.push('已无效');
         return `<button class="tag-pick-item ${on ? 'selected' : ''}" data-pick="${esc(t.name)}" title="${esc(t.name)}（${t.count} 部作品）· 点击${on ? '取消' : ''}选择"><b>${on ? '✓ ' : ''}${esc(t.name)}</b><span>${marks.length ? esc(marks.join('·')) : t.count}</span></button>`;
       }).join('')
       : '<div class="tag-pick-empty">没有匹配的标签</div>';
-    $('#tagPickInfo').textContent = `第 ${pick.page} / ${pages} 页 · 共 ${list.length} 个标签 · 已选 ${pick.sel.size} 个${pick.batch ? ' · 批量中' : ''}`;
+    $('#tagPickInfo').textContent = `${ignFieldLabel(pick.field)} · 第 ${pick.page} / ${pages} 页 · 共 ${list.length} 个 · 已选 ${pick.sel.size} 个${pick.batch ? ' · 批量中' : ''}`;
+    $('#tagPickTypes').querySelectorAll('[data-field]').forEach(b => b.classList.toggle('on', b.dataset.field === pick.field));
     $('#tagPickPrev').disabled = pick.page <= 1;
     $('#tagPickNext').disabled = pick.page >= pages;
     $('#tagPickBatch').textContent = pick.batch ? '退出批量' : '批量选择';
@@ -1692,6 +1699,13 @@ function openTagPicker() {
     if (!pick.batch) pick.sel.clear();
     if (pick.sel.has(name)) pick.sel.delete(name); else pick.sel.add(name);
     draw();
+  };
+  $('#tagPickTypes').onclick = e => {
+    const b = e.target.closest('[data-field]'); if (!b || b.dataset.field === pick.field) return;
+    pick.field = b.dataset.field;
+    pick.page = 1; pick.q = ''; pick.sel.clear(); pick.batch = false;
+    $('#tagPickSearch').value = '';
+    rebuild(); draw();
   };
   $('#tagPickSearch').oninput = e => { pick.q = e.target.value; pick.page = 1; draw(); };
   $('#tagPickPrev').onclick = () => { pick.page--; draw(); };
@@ -1717,13 +1731,13 @@ function openTagPicker() {
     const names = selNames().length ? selNames() : fallbackName();
     if (!names.length) return toast('请先选中标签，或在搜索框输入标签名');
     try {
-      const r = await api('/api/ignored-tags', { method: 'POST', body: { field: 'tags', names } });
-      await finish(r.removed ? `已设为无效：从 ${r.comics} 部作品删除 ${r.removed} 处`
-        : '已设为无效：全库没有命中，之后抓取也不会写回');
+      const r = await api('/api/ignored-tags', { method: 'POST', body: { field: pick.field, names } });
+      await finish(r.removed ? `已将${ignFieldLabel(pick.field)}设为无效：从 ${r.comics} 部作品删除 ${r.removed} 处`
+        : `已将${ignFieldLabel(pick.field)}设为无效：全库没有命中，之后抓取也不会写回`);
     } catch (e) { toast('操作失败：' + e.message); }
   };
   $('#tagPickRenameBtn').onclick = () => {
-    if (!pick.sel.size) return toast('请先选中要修改的标签（右上角「批量选择」进入多选，「全选」一次选中当前筛选结果）');
+    if (!pick.sel.size) return toast(`请先选中要修改的${ignFieldLabel(pick.field)}（右上角「批量选择」进入多选，「全选」一次选中当前筛选结果）`);
     const box = $('#tagPickRename'); box.hidden = !box.hidden;
     if (!box.hidden) $('#tagPickTo').focus();
   };
@@ -1733,10 +1747,10 @@ function openTagPicker() {
     const from = selNames();
     if (from.some(x => x.toLowerCase() === to.toLowerCase())) return toast('新名字和选中的标签相同，无需修改');
     try {
-      const r = await api('/api/tags/rename', { method: 'POST', body: { field: 'tags', from, to } });
+      const r = await api('/api/tags/rename', { method: 'POST', body: { field: pick.field, from, to } });
       await finish(r.comics
-        ? `已把 ${r.renamed} 处改为「${to}」，涉及 ${r.comics} 部作品，去重 ${r.deduped} 处`
-        : '没有找到需要修改的标签');
+        ? `已把 ${r.renamed} 处${ignFieldLabel(pick.field)}改为「${to}」，涉及 ${r.comics} 部作品，去重 ${r.deduped} 处`
+        : '没有找到需要修改的项');
     } catch (e) { toast('修改失败：' + e.message); }
   };
   $('#tagPickTo').onkeydown = e => { if (e.key === 'Enter') $('#tagPickRenameOk').click(); };

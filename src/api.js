@@ -2138,11 +2138,11 @@ async function handle(req, res, u) {
     const clean = [...new Set(froms.map(x => String(x || '').trim()).filter(Boolean))];
     if (!clean.length) return sendJson(res, 400, { error: '请先选择要修改的标签' });
     const r = store.renameTag(field, clean, to);
-    // 左栏自建标签若命中，也一起改名（同样去重、保留 to 写法）。
+    // 左栏自建标签只在改「分类标签」时同步；作者/人物/原作不要串到 shelfTags。
     const toKey = to.toLowerCase(),
       fromKeys = new Set(clean.map(x => x.toLowerCase()).filter(k => k !== toKey));
     let shelfChanged = 0;
-    if (fromKeys.size) {
+    if (field === 'tags' && fromKeys.size) {
       const out = [], seen = new Set();
       for (const t of (store.data.shelfTags || [])) {
         const key = String(t).trim().toLowerCase();
