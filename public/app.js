@@ -48,6 +48,12 @@ const state = {
 };
 /** 标签搜索可指定的字段；key 与后端 TAG_FIELD_KEYS 一致。 */
 const TAG_FIELDS = ['tags', 'characters', 'works', 'authors', 'shelfTags'];
+/** 已设为无效的标签在任何展示/操作入口都当作不存在：按字段精确匹配，忽略大小写与首尾空格。 */
+function visibleMeta(arr, field) {
+  const ignored = new Set((state.boot?.ignoredTags || [])
+    .filter(t => t.field === field).map(t => String(t.name == null ? '' : t.name).trim().toLowerCase()));
+  return (Array.isArray(arr) ? arr : []).filter(v => !ignored.has(String(v == null ? '' : v).trim().toLowerCase()));
+}
 /** 详情页分类标签默认铺开的数量：约 2–3 行，超出才折叠（合集仍全部铺开）。 */
 const DETAIL_TAGS_SHOWN = 24;
 /**
@@ -335,7 +341,7 @@ function renderNav() {
   document.querySelectorAll('.nav-item[data-view]').forEach(el => el.classList.toggle('active', el.dataset.view === state.view));
 }
 function renderTags() {
-  const tags = state.boot?.shelfTags || [];
+  const tags = visibleMeta(state.boot?.shelfTags, 'tags');
   // 内置「合集」入口：所有合集在读时派生出这个标签，按 tags 字段筛即可一次列出全部合集。
   const bundleActive = state.view === 'tag' && (state.tagField || 'tags') === 'tags' && state.tag === '合集';
   const builtin = `<span class="tag-chip tag-builtin ${bundleActive ? 'active' : ''}" data-tag="合集" data-tagfield="tags" title="所有合集">合集</span>`;
@@ -537,7 +543,7 @@ function card(c, subText, subTitle, fromRec = false) {
   // 默认副标题只显示前几个 tag（超出的靠 CSS 单行省略），鼠标悬停可看完整列表。
   // 注意：调用处必须传明确的对象，不能用 list.map(card)——map 的第二参数是索引，
   // 会被当成 subText，把 tag 显示成 0、1、2…
-  const tags = Array.isArray(c.tags) ? c.tags.filter(Boolean).map(String) : [];
+  const tags = visibleMeta(c.tags, 'tags').filter(Boolean).map(String);
   const sub = subText === undefined ? (tags.length ? tags.slice(0, 4).join(' · ') : '') : subText;
   const tip = subTitle === undefined && subText === undefined ? tags.join(' · ') : subTitle;
   // 删除模式连失联作品（本地文件夹已不存在）也能选中，直接移除记录；移动模式只允许非失联的收藏作品
@@ -1091,14 +1097,14 @@ function viewProfile() {
 function viewDetail() {
   const c = state.detail;
   const isBundle = !!c.isBundle;
-  const tags = c.tags || [];
+  const tags = visibleMeta(c.tags, 'tags');
   // 合集标签是成员并集，可能很多：一律全部铺开、自然换行，不做折叠；普通作品默认铺 2–3 行。
   const shown = isBundle ? tags : (state.showAllTags ? tags : tags.slice(0, DETAIL_TAGS_SHOWN));
   // 带删除叉的标签：悬停放大后露出 ×，点 × 只从这部作品移除，不影响同标签的其他作品。
-  const delChip = (t, kind) => `<span class="chip click" data-searchtag="${esc(t)}" data-kind="${kind}">${esc(t)}<span class="chip-del" data-deltag="${esc(t)}" data-delkind="${kind}" title="从这部作品删除">×</span></span>`;
+  const delChip = (t, kind) => `<span class="chip click" data-searchtag="${esc(t)}" data-kind="${kind}" title="${esc(t)}">${esc(t)}<span class="chip-del" data-deltag="${esc(t)}" data-delkind="${kind}" title="从这部作品删除">×</span></span>`;
   // 合集标签同样可编辑：✎ 改名 / × 删除都同步到合集内所有分册（有的改/删，没有的补上）。
-  const bundleChip = (t, kind) => `<span class="chip click" data-searchtag="${esc(t)}" data-kind="${kind}">${esc(t)}<span class="chip-edit" data-bundleedit="${esc(t)}" data-delkind="${kind}" title="改名（合集内所有分册同步）">✎</span><span class="chip-del" data-bundledel="${esc(t)}" data-delkind="${kind}" title="从合集内所有分册删除">×</span></span>`;
-  const chips = (arr, kind) => (arr || []).map(t => isBundle ? bundleChip(t, kind) : delChip(t, kind)).join('') +
+  const bundleChip = (t, kind) => `<span class="chip click" data-searchtag="${esc(t)}" data-kind="${kind}" title="${esc(t)}">${esc(t)}<span class="chip-edit" data-bundleedit="${esc(t)}" data-delkind="${kind}" title="改名（合集内所有分册同步）">✎</span><span class="chip-del" data-bundledel="${esc(t)}" data-delkind="${kind}" title="从合集内所有分册删除">×</span></span>`;
+  const chips = (arr, kind) => visibleMeta(arr, kind).map(t => isBundle ? bundleChip(t, kind) : delChip(t, kind)).join('') +
     `<span class="chip add" data-addfield="${kind}">+</span>`;
   // 标题右侧的醒目收藏按键：一眼可见，点击可切换 / 选择收藏夹；失联且未收藏时禁用（后端不允许）。
   const favBtn = c.lost && !c.favorite
@@ -1625,18 +1631,25 @@ async function openAddTagModal(field) {
   } catch (_) { const h = $('#tagSugHead'); if (h) h.textContent = '相关推荐 · 加载失败，可直接输入'; }
 }
 
-/** 标签库弹窗：右上角「批量选择」可全选本页；点标签即选中/取消（可多选）。
+/** 标签库弹窗：点标签=单选；「批量选择」进入多选模式；「全选」一次选中当前筛选结果。
+ *  选中项按标签原文精确匹配：NTR / ntr / Ntr 是三个独立标签，点谁只选谁。
  *  右下角四个操作按钮统一处理选中项：新建标签 / 无效标签 / 一键修改 / 取消。
- *  没选中任何标签时，新建标签与无效标签会退化为使用搜索框里输入的标签名。 */
+ *  没选中任何标签时，新建标签与无效标签退化为使用搜索框里输入的标签名。 */
 function openTagPicker() {
+  const ignored = new Set((state.boot?.ignoredTags || [])
+    .filter(t => t.field === 'tags').map(t => String(t.name || '').trim().toLowerCase()));
+  // 无效标签按定义不该再出现在任何列表里；设置页的「无效标签库」仍可查看/解除。
   const all = (state.boot?.facets?.tags || [])
     .map(t => ({ name: String(t.name || ''), count: Number(t.count) || 0 }))
-    .filter(t => t.name);
-  const added = new Set((state.boot?.shelfTags || []).map(t => String(t).toLowerCase()));
-  const ignored = new Set((state.boot?.ignoredTags || [])
-    .filter(t => t.field === 'tags').map(t => String(t.name || '').toLowerCase()));
+    .filter(t => t.name && !ignored.has(t.name.trim().toLowerCase()));
+  const added = new Set((state.boot?.shelfTags || [])
+    .map(t => String(t).toLowerCase()).filter(t => !ignored.has(t)));
   const perPage = 50; // 5 列 × 10 行
-  const pick = { page: 1, q: '', sel: new Set() };
+  const pick = { page: 1, q: '', sel: new Set(), batch: false };
+  const filtered = () => {
+    const q = pick.q.trim().toLowerCase();
+    return q ? all.filter(t => t.name.toLowerCase().includes(q)) : all;
+  };
 
   modal('标签库', `
     <div class="form-row"><label>搜索标签</label><input type="text" id="tagPickSearch" placeholder="筛选标签；没选中时也可直接输入标签名"></div>
@@ -1644,29 +1657,30 @@ function openTagPicker() {
     <div class="tag-pick-foot"><span id="tagPickInfo"></span><span class="spacer"></span>
       <button class="btn" id="tagPickPrev">上一页</button><button class="btn" id="tagPickNext">下一页</button></div>
     <div class="tag-pick-rename" id="tagPickRename" hidden><label>改成</label><input type="text" id="tagPickTo" placeholder="新标签名"><button class="btn primary small" id="tagPickRenameOk">确认修改</button></div>
-    <div class="hint" id="tagPickHint">点标签选中（可多选）；下方按钮对选中项操作，右上角「批量选择」可全选本页</div>`,
+    <div class="hint" id="tagPickHint">默认点一个标签只选它自己；点「批量选择」后可连续多选；「全选」会选中当前筛选结果里的全部标签。大小写不同的标签互不干扰。</div>`,
     `<span class="spacer"></span><button class="btn" id="tagPickCreate">新建标签</button><button class="btn" id="tagPickIgnore">无效标签</button><button class="btn" id="tagPickRenameBtn">一键修改</button><button class="btn" data-close>取消</button>`,
-    false, '<button class="btn small" id="tagPickBatch">批量选择</button>');
+    false, '<button class="btn small" id="tagPickBatch">批量选择</button><button class="btn small" id="tagPickAll">全选</button>');
 
   const draw = () => {
-    const q = pick.q.trim().toLowerCase();
-    const list = q ? all.filter(t => t.name.toLowerCase().includes(q)) : all;
+    const list = filtered();
     const pages = Math.max(1, Math.ceil(list.length / perPage));
     pick.page = Math.max(1, Math.min(pick.page, pages));
     const slice = list.slice((pick.page - 1) * perPage, pick.page * perPage);
     $('#tagPickGrid').innerHTML = slice.length
       ? slice.map(t => {
-        const key = t.name.toLowerCase(), on = pick.sel.has(key);
+        const key = t.name.toLowerCase(), on = pick.sel.has(t.name);
         const marks = [];
         if (added.has(key)) marks.push('已收藏');
         if (ignored.has(key)) marks.push('已无效');
-        return `<button class="tag-pick-item ${on ? 'selected' : ''}" data-pick="${esc(t.name)}" title="点击${on ? '取消' : ''}选择"><b>${on ? '✓ ' : ''}${esc(t.name)}</b><span>${marks.length ? esc(marks.join('·')) : t.count}</span></button>`;
+        return `<button class="tag-pick-item ${on ? 'selected' : ''}" data-pick="${esc(t.name)}" title="${esc(t.name)}（${t.count} 部作品）· 点击${on ? '取消' : ''}选择"><b>${on ? '✓ ' : ''}${esc(t.name)}</b><span>${marks.length ? esc(marks.join('·')) : t.count}</span></button>`;
       }).join('')
       : '<div class="tag-pick-empty">没有匹配的标签</div>';
-    $('#tagPickInfo').textContent = `第 ${pick.page} / ${pages} 页 · 共 ${list.length} 个标签 · 已选 ${pick.sel.size} 个`;
+    $('#tagPickInfo').textContent = `第 ${pick.page} / ${pages} 页 · 共 ${list.length} 个标签 · 已选 ${pick.sel.size} 个${pick.batch ? ' · 批量中' : ''}`;
     $('#tagPickPrev').disabled = pick.page <= 1;
     $('#tagPickNext').disabled = pick.page >= pages;
-    $('#tagPickBatch').textContent = slice.length && slice.every(t => pick.sel.has(t.name.toLowerCase())) ? '取消全选' : '批量选择';
+    $('#tagPickBatch').textContent = pick.batch ? '退出批量' : '批量选择';
+    $('#tagPickBatch').classList.toggle('primary', pick.batch);
+    $('#tagPickAll').textContent = list.length && list.every(t => pick.sel.has(t.name)) ? '取消全选' : '全选';
   };
   const finish = async msg => { closeModal(); await bootstrap(); toast(msg); };
   const selNames = () => [...pick.sel];
@@ -1674,19 +1688,21 @@ function openTagPicker() {
 
   $('#tagPickGrid').onclick = e => {
     const b = e.target.closest('[data-pick]'); if (!b) return;
-    const key = b.dataset.pick.toLowerCase();
-    pick.sel.has(key) ? pick.sel.delete(key) : pick.sel.add(key);
+    const name = b.dataset.pick; // 按原始写法精确选中，不把 NTR / ntr / Ntr 混在一起
+    if (!pick.batch) pick.sel.clear();
+    if (pick.sel.has(name)) pick.sel.delete(name); else pick.sel.add(name);
     draw();
   };
   $('#tagPickSearch').oninput = e => { pick.q = e.target.value; pick.page = 1; draw(); };
   $('#tagPickPrev').onclick = () => { pick.page--; draw(); };
   $('#tagPickNext').onclick = () => { pick.page++; draw(); };
-  $('#tagPickBatch').onclick = () => {
-    const q = pick.q.trim().toLowerCase();
-    const list = q ? all.filter(t => t.name.toLowerCase().includes(q)) : all;
-    const slice = list.slice((pick.page - 1) * perPage, pick.page * perPage);
-    const allOn = slice.length && slice.every(t => pick.sel.has(t.name.toLowerCase()));
-    for (const t of slice) { allOn ? pick.sel.delete(t.name.toLowerCase()) : pick.sel.add(t.name.toLowerCase()); }
+  $('#tagPickBatch').onclick = () => { pick.batch = !pick.batch; draw(); };
+  $('#tagPickAll').onclick = () => {
+    pick.batch = true;
+    const list = filtered();
+    const allOn = list.length > 0 && list.every(t => pick.sel.has(t.name));
+    if (allOn) pick.sel.clear();
+    else for (const t of list) pick.sel.add(t.name);
     draw();
   };
   $('#tagPickCreate').onclick = async () => {
@@ -1707,7 +1723,7 @@ function openTagPicker() {
     } catch (e) { toast('操作失败：' + e.message); }
   };
   $('#tagPickRenameBtn').onclick = () => {
-    if (!pick.sel.size) return toast('请先选中要修改的标签（右上角「批量选择」可全选本页）');
+    if (!pick.sel.size) return toast('请先选中要修改的标签（右上角「批量选择」进入多选，「全选」一次选中当前筛选结果）');
     const box = $('#tagPickRename'); box.hidden = !box.hidden;
     if (!box.hidden) $('#tagPickTo').focus();
   };
@@ -2851,7 +2867,7 @@ function ignFieldLabel(f) { return (IGN_FIELDS.find(x => x[0] === f) || [f, f])[
 function ignoredTagChips() {
   const items = state.boot?.ignoredTags || [];
   if (!items.length) return '<div class="hint" style="margin:0">还没有设置任何无效标签。</div>';
-  return items.map(t => `<span class="chip ign-chip"><b>${esc(ignFieldLabel(t.field))}</b>${esc(t.name)}<button type="button" class="ign-del" data-ignfield="${esc(t.field)}" data-igndel="${esc(t.name)}" title="从无效标签库移除（不再自动清理，下次抓取会重新写回）">×</button></span>`).join('');
+  return items.map(t => `<span class="chip ign-chip" title="${esc(ignFieldLabel(t.field))} · ${esc(t.name)}"><b>${esc(ignFieldLabel(t.field))}</b>${esc(t.name)}<button type="button" class="ign-del" data-ignfield="${esc(t.field)}" data-igndel="${esc(t.name)}" title="从无效标签库移除（不再自动清理，下次抓取会重新写回）">×</button></span>`).join('');
 }
 
 function viewSettings() {
@@ -2872,7 +2888,7 @@ function viewSettings() {
   </div>
   <div class="detail-sep"></div>
   <div class="section"><h2>无效标签库</h2>
-    <div class="hint" style="margin:0 0 10px">有人乱填标签会让作品定位失准。加进来之后，系统会<b>只在该字段内</b>搜索全库同名标签并删除（不区分大小写，不做包含匹配）：例如把「登场人物 · 恶心黄毛」设为无效，只清理各作品的登场人物，不影响分类标签里的同名项。删掉的同时会记住这条，之后自动抓取也不会再写回来。</div>
+    <div class="hint" style="margin:0 0 10px">有人乱填标签会让作品定位失准。加进来之后，系统会<b>只在该字段内</b>搜索全库同名标签并删除（不区分大小写，不做包含匹配）：例如把「登场人物 · 恶心黄毛」设为无效，只清理各作品的登场人物，不影响分类标签里的同名项。<b>之后无论自动抓取、手工添加还是合集编辑，都不会再写回；详情、卡片和标签库也不再显示。</b></div>
     <div class="form-row"><label>添加无效标签</label>
       <select id="ignField">${IGN_FIELDS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>
       <input type="text" id="ignName" placeholder="要屏蔽的标签名，如：恶心黄毛" maxlength="60">

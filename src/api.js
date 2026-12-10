@@ -1332,7 +1332,9 @@ async function handle(req, res, u) {
       const key = x => clean(x).toLowerCase();
       const op = String(body.op || '');
       const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' }[field];
-      const touch = (m, arr) => { m[field] = uniq(arr.map(clean).filter(Boolean)); };
+      const touch = (m, arr) => {
+        m[field] = uniq(arr.map(clean).filter(Boolean).filter(x => !store.isIgnoredTag(field, x)));
+      };
       const unexclude = (m, name) => {
         if (!m.excludedMeta?.[field]) return;
         m.excludedMeta[field] = m.excludedMeta[field].filter(x => key(x) !== key(name));
@@ -1347,6 +1349,7 @@ async function handle(req, res, u) {
         const v = clean(body.value);
         if (!v) return sendJson(res, 400, { error: label + '不能为空' });
         if (v.length > 60) return sendJson(res, 400, { error: label + '过长（最多 60 字）' });
+        if (store.isIgnoredTag(field, v)) return sendJson(res, 400, { error: `「${v}」已设为无效标签，不能添加` });
         for (const m of members) {
           const arr = Array.isArray(m[field]) ? m[field] : [];
           if (arr.some(x => key(x) === key(v))) continue;
@@ -1364,6 +1367,7 @@ async function handle(req, res, u) {
         const from = clean(body.from), to = clean(body.to);
         if (!from || !to) return sendJson(res, 400, { error: '原名称和新名称都不能为空' });
         if (to.length > 60) return sendJson(res, 400, { error: label + '过长（最多 60 字）' });
+        if (store.isIgnoredTag(field, to)) return sendJson(res, 400, { error: `「${to}」已设为无效标签，不能改名成它` });
         if (key(from) === key(to)) return sendJson(res, 400, { error: '新旧名称相同，无需修改' });
         for (const m of members) {
           const arr = Array.isArray(m[field]) ? m[field] : [];
@@ -1418,14 +1422,22 @@ async function handle(req, res, u) {
       if (Array.isArray(body.excludedMeta) || body.excludedMeta === null) c.excludedMeta = {};
       for (const k of ['tags', 'authors', 'characters', 'works']) {
         if (!Array.isArray(body[k])) continue;
-        const next = uniq(body[k].map(String));
+        const raw = uniq(body[k].map(String));
+        // 无效标签在任何写入口都不能重新出现；被拦下的值继续留在排除表里。
+        const droppedIgnored = raw.filter(x => store.isIgnoredTag(k, x));
+        const next = raw.filter(x => !store.isIgnoredTag(k, x));
         const before = c[k] || [];
         if (body.excludedMeta !== null) {
           const ex = new Set([...(c.excludedMeta?.[k] || []), ...before.filter(x => !next.includes(x))]);
           // 手工加回来的项解除排除，否则下次抓取仍会被挡住。
           for (const x of next) ex.delete(x);
+          for (const x of droppedIgnored) ex.add(x);
           if (ex.size) { c.excludedMeta = c.excludedMeta || {}; c.excludedMeta[k] = [...ex]; }
           else if (c.excludedMeta) delete c.excludedMeta[k];
+        } else if (droppedIgnored.length) {
+          const ex = new Set([...(c.excludedMeta?.[k] || []), ...droppedIgnored]);
+          c.excludedMeta = c.excludedMeta || {};
+          c.excludedMeta[k] = [...ex];
         }
         c[k] = next;
       }
@@ -2081,6 +2093,7 @@ async function handle(req, res, u) {
   if (p === '/api/shelf-tags' && method === 'POST') {
     const t = String(body.tag || '').trim();
     if (!t) return sendJson(res, 400, { error: '标签不能为空' });
+    if (store.isIgnoredTag('tags', t)) return sendJson(res, 400, { error: `「${t}」已设为无效标签，不能添加` });
     store.addShelfTag(t);
     return sendJson(res, 200, { shelfTags: store.shelfTags });
   }

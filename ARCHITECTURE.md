@@ -300,9 +300,9 @@ queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
 
 | 能力 | 入口 | 实现 |
 | --- | --- | --- |
-| 左栏「我的标签」快速添加 | `openTagPicker()` | `/api/shelf-tags`，5×10 网格、搜索、批量选择 |
+| 左栏「我的标签」快速添加 | `openTagPicker()` | `/api/shelf-tags`，5×10 网格、搜索；默认单选，「批量选择」进入多选，「全选」按当前筛选结果全选/取消；大小写变体按原文精确区分 |
 | 一键改名 | 标签库「一键修改」 | `/api/tags/rename` → `store.renameTag()`，全库按字段改名、大小写不敏感去重、保留目标写法，同步 shelfTags |
-| 无效标签库 | 标签库「无效标签」/ 设置页 | `/api/ignored-tags` 支持 `names[]`，全库清理并登记 `excludedMeta`，抓取不写回；`releaseIgnoredTag()` 解除 |
+| 无效标签库 | 标签库「无效标签」/ 设置页 | `/api/ignored-tags` 支持 `names[]`，全库清理并给每部作品登记 `excludedMeta`，抓取/手工/合集三条写入口均不回写；详情/卡片/标签库/我的标签统一隐藏；`releaseIgnoredTag()` 解除 |
 | 相关推荐 | 详情标签字段 `+` 弹窗 | `/api/tags/suggest` → `store.suggestTags()`，以本作其它字段为线索找相似作品，推荐目标字段值；点一下即添加 |
 | 连续添加 | 同上 | 弹窗内点推荐/回车即串行落库，不关闭；普通作品写自身 meta，合集写 bundleMeta |
 | 合集标签编辑 | 合集详情 chip 上 ✎ / × / + | 见 §2.3，同步到所有分册 |

@@ -84,8 +84,8 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .tag-chip .x:hover{color:#e55}
 /* 添加标签弹窗：5 列 × 10 行，鼠标点选，其余翻页 */
 .tag-pick-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:12px 0;max-height:min(58vh,540px);overflow:auto}
-.tag-pick-item{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:#444;font-size:12px;cursor:pointer;text-align:left}
-.tag-pick-item b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag-pick-item{display:flex;align-items:flex-start;justify-content:space-between;gap:6px;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:#444;font-size:12px;cursor:pointer;text-align:left}
+.tag-pick-item b{font-weight:400;min-width:0;white-space:normal;overflow-wrap:anywhere;word-break:break-word;line-height:1.35}
 .tag-pick-item>span{color:#aaa;font-size:11px;flex-shrink:0}
 .tag-pick-item:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
 .tag-pick-item.selected{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}

@@ -236,6 +236,18 @@ class Store {
 
   get ignoredTags() { return this.data.ignoredTags || []; }
 
+  /** 无效标签按字段精确匹配（去空格、忽略大小写）。 */
+  isIgnoredTag(field, name) {
+    const key = String(name == null ? '' : name).trim().toLowerCase();
+    if (!key) return false;
+    return this.ignoredTags.some(t => t.field === field && String(t.name == null ? '' : t.name).trim().toLowerCase() === key);
+  }
+
+  /** 过滤掉某字段里的无效标签，保留原写法；不修改传入数组。 */
+  stripIgnored(field, values) {
+    return (Array.isArray(values) ? values : []).filter(v => !this.isIgnoredTag(field, v));
+  }
+
   /**
    * 把一个标签加入无效标签库，并立刻从全库对应字段里清掉。
    * 匹配规则：同字段内 trim + 不区分大小写精确相等（不做包含匹配，避免误删正常标签）。
@@ -248,16 +260,23 @@ class Store {
     if (!key) return { comics: 0, removed: 0 };
     let comics = 0, removed = 0;
     for (const c of this.data.comics) {
+      // 先登记全局排除：即使当前这部作品没有该标签，将来自动抓取也不能把它写回来。
+      // 归一化后的 key 与 excludedMeta 的大小写无关比对天然兼容，解除时也会一起移除。
+      const ex = new Set([...(c.excludedMeta?.[field] || []), key]);
+      c.excludedMeta = c.excludedMeta || {};
+      c.excludedMeta[field] = [...ex];
       const arr = c[field];
       if (!Array.isArray(arr) || !arr.length) continue;
       const drop = arr.filter(x => String(x).trim().toLowerCase() === key);
       if (!drop.length) continue;
       c[field] = arr.filter(x => String(x).trim().toLowerCase() !== key);
-      // 记住具体写法（可能有大小写/空格变体），applyMetadata 按字符串精确比对排除。
-      const ex = new Set([...(c.excludedMeta?.[field] || []), ...drop]);
-      c.excludedMeta = c.excludedMeta || {};
+      for (const x of drop) ex.add(String(x).trim());
       c.excludedMeta[field] = [...ex];
       comics++; removed += drop.length;
+    }
+    // 自建标签栏也不能再留着这个标签。
+    if (field === 'tags') {
+      this.data.shelfTags = (this.data.shelfTags || []).filter(t => String(t).trim().toLowerCase() !== key);
     }
     return { comics, removed };
   }
@@ -277,17 +296,25 @@ class Store {
     for (const c of this.data.comics) {
       let touched = false;
       for (const [field, keys] of byField) {
-        const arr = c[field];
-        if (!Array.isArray(arr) || !arr.length) continue;
-        const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
-        if (!drop.length) continue;
-        c[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
-        const ex = new Set([...(c.excludedMeta?.[field] || []), ...drop]);
+        // 全库都登记排除：没命中过的作品以后抓取也不能写回无效标签。
+        const ex = new Set([...(c.excludedMeta?.[field] || []), ...keys]);
         c.excludedMeta = c.excludedMeta || {};
+        const arr = c[field];
+        if (Array.isArray(arr) && arr.length) {
+          const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
+          if (drop.length) {
+            c[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
+            for (const x of drop) ex.add(String(x).trim());
+            removed += drop.length; touched = true;
+          }
+        }
         c.excludedMeta[field] = [...ex];
-        removed += drop.length; touched = true;
       }
       if (touched) comics++;
+    }
+    if (byField.has('tags')) {
+      const keys = byField.get('tags');
+      this.data.shelfTags = (this.data.shelfTags || []).filter(t => !keys.has(String(t).trim().toLowerCase()));
     }
     return { comics, removed };
   }
@@ -593,6 +620,7 @@ class Store {
   }
 
   addShelfTag(tag) {
+    if (this.isIgnoredTag('tags', tag)) return;
     if (!this.data.shelfTags.some(t => t.toLowerCase() === tag.toLowerCase())) {
       this.data.shelfTags.push(tag);
       this.save();
