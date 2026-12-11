@@ -134,18 +134,21 @@ async function fetchHtml(url, { waitMs = 30000 } = {}) {
     // 页面本身是作品页就该收下，否则会被误判成「抓不到 / 搜不到」。
     const wantAlbum = /^\/album\/\d+$/.test(wantPath);
     let redirectedTo = '';
-    try { await w.loadURL(url); } catch (e) { /* 403/挑战页也会走完加载，交给下面的轮询判断 */ }
+    // loadURL 只在「加载完成」时 resolve；站点被墙/一直不返回时会永不 resolve，
+    // 整个抓取（含批量）就卡死在这一行。给个上界，后面靠轮询判断页面状态。
+    await Promise.race([
+      w.loadURL(url).catch(() => {}),
+      sleep(Math.min(waitMs, 20000))
+    ]);
 
     const startedAt = Date.now();
     const deadline = startedAt + waitMs;
     let revealed = false;
     while (Date.now() < deadline) {
       await sleep(700);
-      let raw;
-      try {
-        raw = await w.webContents.executeJavaScript(
-          'JSON.stringify({r:document.readyState,t:document.title||"",u:location.href,h:(document.documentElement?document.documentElement.outerHTML:"")})', true);
-      } catch (_) { continue; } // 页面正在跳转（过验证会刷新）
+      // 页面正在跳转/过验证时 executeJavaScript 可能一直不返回，必须带上界，否则循环停不下来。
+      const raw = await jsEval(w,
+        'JSON.stringify({r:document.readyState,t:document.title||"",u:location.href,h:(document.documentElement?document.documentElement.outerHTML:"")})', 6000);
       if (!raw) continue;
       let s;
       try { s = JSON.parse(raw); } catch (_) { continue; }
@@ -186,13 +189,128 @@ async function fetchHtml(url, { waitMs = 30000 } = {}) {
   }
 }
 
+/**
+ * 在页面里执行一段 JS 并取回结果，带硬超时。
+ * 站点被墙、卡在验证页、导航一直不结束时，Electron 的 executeJavaScript 会永远不 resolve，
+ * 调用方（测试登录 / 抓取）就会一直挂在「正在检查…」。任何读页面都必须走上界。
+ */
+function jsEval(w, code, ms = 4000) {
+  if (!w || w.isDestroyed()) return Promise.resolve(null);
+  let timer = null;
+  const guard = new Promise(resolve => {
+    timer = setTimeout(() => resolve(null), ms);
+    if (timer.unref) timer.unref();
+  });
+  const run = Promise.resolve()
+    .then(() => w.webContents.executeJavaScript(code, true))
+    .catch(() => null);
+  return Promise.race([run, guard]).then(v => { clearTimeout(timer); return v == null ? null : v; });
+}
+
 /** 读取抓取窗口当前页面 HTML（设置页/诊断用，不改变窗口状态）。 */
 async function peek() {
   if (!alive()) return '';
+  return (await jsEval(win, 'document.documentElement?document.documentElement.outerHTML:""', 5000)) || '';
+}
+
+/** 站点「已登录」的痕迹：登出链接/锚文本（限定链接，避免正文里出现「登出」两个字就误判）。 */
+const SIGN_OUT_RE = /(?:href|action)\s*=\s*["'][^"']*(?:sign[_-]?out|log[_-]?out|signout|logout)[^"']*["']|<a\b[^>]*>\s*(?:登出|退出登录|退出登錄|注销账号)\s*<\/a>/i;
+/** 站点「未登录」的痕迹：登录/注册入口。 */
+const SIGN_IN_RE = /(?:href|action)\s*=\s*["'][^"']*(?:sign[_-]?in|\/login|register|signup)[^"']*["']|<a\b[^>]*>\s*(?:登入|登录|登錄|註冊|注册)\s*<\/a>/i;
+
+/**
+ * 禁漫（IPB 论坛）**只有登录后才有**的 Cookie：会员编号 + 密码哈希。
+ * 匿名访问时它们要么不存在，要么值为 "0"。
+ *
+ * 特别注意：igneous、avs 是站点的**反爬签名** Cookie，匿名访问也会下发。
+ * 之前把这两个算进登录凭据，结果「窗口根本没登录」也会报「登录态可用：已通过 Cookie 确认」。
+ * 现在只认 ipb_member_id（非 0），并且要求 ipb_pass_hash 不是 0（登出后它可能残留成 0）。
+ */
+function judgeLoginCookie(cookies) {
+  const list = (Array.isArray(cookies) ? cookies : []).filter(c => c && typeof c === 'object');
+  const get = name => list.find(c => String(c.name || '').toLowerCase() === name);
+  const valid = v => { const s = String(v == null ? '' : v).trim(); return !!s && s !== '0'; };
+  const mid = get('ipb_member_id');
+  const hash = get('ipb_pass_hash');
+  const ok = !!(mid && valid(mid.value) && (!hash || valid(hash.value)));
+  return { ok, memberId: ok ? String(mid.value).trim() : '', names: list.map(c => String(c.name || '')) };
+}
+
+/**
+ * 判断抓取窗口所在会话在某个站点是否已登录。
+ * 这条路不依赖 Python/jmcomic：用户在抓取窗口里登录过，Cookie 就留在本机 session 里，
+ * 抓取时窗口请求会自动带上，所以「登录态」在这里同样成立。
+ * 返回 { available, loggedIn, via, url, error, note }；只读，不改窗口状态（没开就用隐藏窗口读一次）。
+ */
+async function loginState(baseUrl) {
+  const el = parts();
+  if (!el) {
+    return { available: false, loggedIn: false, via: '', url: '', error: '当前不是桌面客户端，读不到浏览器登录态' };
+  }
+  const target = String(baseUrl || '').trim();
+  if (!target) return { available: true, loggedIn: false, via: '', url: '', error: '没有可用的站点地址' };
+  // 正在为抓取加载页面：这时候再导航会打断那一次抓取，直接让调用方稍后再试。
+  if (busy) {
+    return { available: true, loggedIn: false, via: '', url: currentUrl(), error: '抓取窗口正在抓取，稍后再测登录态' };
+  }
+
+  const created = !alive();
+  const w = ensureWindow({ show: false });
+  const wasVisible = (() => { try { return w.isVisible(); } catch (_) { return false; } })();
+  let cookies = [];
+  try { cookies = await w.webContents.session.cookies.get({ url: target }); } catch (_) {}
+  const ck = judgeLoginCookie(cookies);
+  const hasLoginCookie = ck.ok;
+
+  let html = '';
   try {
-    return (await win.webContents.executeJavaScript(
-      'document.documentElement?document.documentElement.outerHTML:""', true)) || '';
-  } catch (_) { return ''; }
+    // 窗口当前就在这个站上（用户刚登录完）：直接读当前页，不重载、不打断他。
+    let sameHost = false;
+    try { const cur = currentUrl(); sameHost = !!cur && new URL(cur).host === new URL(target).host; } catch (_) {}
+    if (!sameHost) {
+      w.loadURL(target).catch(() => {});
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline) {
+        await sleep(400);
+        if ((await jsEval(w, 'document.readyState', 2500)) === 'complete') break;
+      }
+    }
+    html = (await jsEval(w, 'document.documentElement?document.documentElement.outerHTML:""', 4000)) || '';
+  } catch (_) { /* 页面没加载出来就退回 Cookie 判断 */ }
+  finally {
+    // 只是为了判定而新建的隐藏窗口：读完关掉，别留在后台。
+    if (created && !wasVisible) { try { w.close(); } catch (_) {} }
+  }
+
+  const signOut = SIGN_OUT_RE.test(html);
+  const signIn = SIGN_IN_RE.test(html);
+  const challenged = !!html && CHALLENGE_RE.test(html.slice(0, 8000));
+  let loggedIn = signOut;
+  let via = signOut ? 'page' : '';
+  // 页面能读到、并且明确是「登录/注册」入口：以页面为准，不看 Cookie（登出后 Cookie 可能残留）。
+  if (!loggedIn && html && hasLoginCookie && !signIn) { loggedIn = true; via = 'cookie'; }
+  // 页面没读到（站点被墙/一直跳转）：只有 IPB 登录凭据才敢断定，反爬签名 Cookie 不算。
+  if (!loggedIn && !html && hasLoginCookie) { loggedIn = true; via = 'cookie'; }
+  // 只有 igneous / avs 这类反爬签名：说明不了登录态，明确告诉用户去窗口里登录。
+  const antiBotOnly = !ck.ok && ck.names.some(n => /^(igneous|avs)$/i.test(n));
+
+  return {
+    available: true, loggedIn, via, url: currentUrl(),
+    cookieCount: cookies.length,
+    note: loggedIn
+      ? (via === 'page'
+        ? '抓取窗口页面里有登出入口'
+        : '本机 session 里有禁漫登录 Cookie（ipb_member_id），窗口请求会带上它')
+      : '',
+    error: loggedIn ? '' : (challenged
+      ? '抓取窗口停在站点验证页：先在窗口里过一下验证，再登录禁漫'
+      : (signIn
+        ? '页面里仍是「登录/注册」入口，说明这个窗口还没登录禁漫'
+        : (html
+          ? '页面里没看到登录状态，请确认抓取窗口里已登录禁漫'
+          : '抓取窗口没能加载站点页面')))
+      + (antiBotOnly ? '（本机只有 igneous/avs 这类反爬签名 Cookie，它们不等于已登录）' : ''),
+  };
 }
 
 /** 关闭抓取窗口（批量结束或用户自己关都可以）。 */
@@ -203,4 +321,4 @@ function close() {
   return { closed: true };
 }
 
-module.exports = { status, open, fetchHtml, close, peek, chromeUA };
+module.exports = { status, open, fetchHtml, close, peek, loginState, chromeUA };
