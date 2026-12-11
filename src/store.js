@@ -29,9 +29,10 @@ const DEFAULT = () => ({
     // 字段不存在与用户主动清除成空串是两种不同状态，见 actionKey()）。
     hotkeyImportMeta: 'Ctrl+Shift+KeyV', hotkeyFetchMeta: 'Ctrl+Shift+KeyF',
     hotkeyFullscreen: 'F11', hotkeyBack: 'Alt+ArrowLeft',
-    // 抓取相关开关：browserFetch=直连被反爬拦住时借抓取窗口；autoBundle=抓到同系列/同版本作品自动编合集。
-    // 两者都默认开启，写成显式默认值，落盘后从设置里能看出状态，不依赖「字段缺失=开」的隐式约定。
-    browserFetch: true, autoBundle: true },
+    // 抓取相关开关：browserFetch=直连被反爬拦住时借抓取窗口。
+    // 禁漫账号：填了就以登录态抓取（登录后能看到未登录隐藏的标签/人物/原作），
+    // 密码只留在本地 library.json，不下发前端（见 api.js 的 publicSettings）。
+    browserFetch: true, jmUser: '', jmPass: '' },
   createdAt: nowISO()
 });
 
@@ -118,10 +119,13 @@ class Store {
     } catch (_) {}
   }
 
-  /** 旧版本把文件夹名括号内容当标签；清掉本地来源的这类伪标签，手工/在线来源不动。 */
+  /** 旧版本把文件夹名括号内容当标签；清掉本地来源的这类伪标签，手工/在线来源不动。
+   *  保护：有 metaFetchedAt（明确抓取过）或 metaSource=online 的记录，标签是真实抓取结果，
+   *  即使来源字段被扫描降级成 local 也绝不清空——否则一次刷新就会把全库标签抹掉。 */
   normalizeLocalTags() {
     let changed = false;
     for (const c of this.data.comics || []) {
+      if (c.metaFetchedAt || c.metaSource === 'online' || c.metaSource === 'manual' || c.metaSource === 'bundle') continue;
       if ((!c.metaSource || c.metaSource === 'local') && Array.isArray(c.tags) && c.tags.length) {
         c.tags = []; changed = true;
       }
@@ -246,6 +250,44 @@ class Store {
   /** 过滤掉某字段里的无效标签，保留原写法；不修改传入数组。 */
   stripIgnored(field, values) {
     return (Array.isArray(values) ? values : []).filter(v => !this.isIgnoredTag(field, v));
+  }
+
+  /**
+   * 单部作品过一遍无效标签库：命中就删，并把名称登记进它的 excludedMeta，
+   * 之后自动抓取（applyMetadata）也不会再写回来。
+   * 批量重抓时每抓完一部就调一次，代价只和这部作品的字段有关，不必等收尾再全库扫一遍。
+   * @returns {number} 实际删掉的条目数
+   */
+  stripIgnoredFrom(comic) {
+    if (!comic) return 0;
+    const byField = new Map();
+    for (const t of this.ignoredTags) {
+      const key = String(t.name || '').trim().toLowerCase();
+      if (!META_FIELDS.includes(t.field) || !key) continue;
+      if (!byField.has(t.field)) byField.set(t.field, new Set());
+      byField.get(t.field).add(key);
+    }
+    if (!byField.size) return 0;
+    let removed = 0;
+    for (const [field, keys] of byField) {
+      const ex = new Set([...(comic.excludedMeta?.[field] || []), ...keys]);
+      comic.excludedMeta = comic.excludedMeta || {};
+      const arr = comic[field];
+      if (Array.isArray(arr) && arr.length) {
+        const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
+        if (drop.length) {
+          comic[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
+          for (const x of drop) ex.add(String(x).trim());
+          removed += drop.length;
+        }
+      }
+      comic.excludedMeta[field] = [...ex];
+    }
+    if (byField.has('tags')) {
+      const keys = byField.get('tags');
+      this.data.shelfTags = (this.data.shelfTags || []).filter(t => !keys.has(String(t).trim().toLowerCase()));
+    }
+    return removed;
   }
 
   /**
