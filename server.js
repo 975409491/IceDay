@@ -48,7 +48,7 @@ function start(port = PORT) {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const actual = server.address().port;
-      console.log(`IceDay v0.33 已启动: http://127.0.0.1:${actual}`);
+      console.log(`IceDay v0.34 已启动: http://127.0.0.1:${actual}`);
       resolve({ port: actual, server });
     });
   });
