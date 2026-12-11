@@ -1,4 +1,4 @@
-/* IceDay v0.33 — 原生前端 */
+/* IceDay v0.34 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -8,7 +8,8 @@ const api = async (url, opts = {}) => {
   const r = await fetch(url, {
     method: opts.method || 'GET',
     headers: opts.body ? { 'Content-Type': 'application/json' } : undefined,
-    body: opts.body ? JSON.stringify(opts.body) : undefined
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal // 长任务（测试登录/抓取）要能主动放弃，否则界面只能干等
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || ('请求失败 ' + r.status));
@@ -18,6 +19,29 @@ let toastTimer;
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, 2200);
+}
+/* 耗时操作遮罩：超过 400ms 才出现，小库瞬时完成不会闪；文件量大时模糊整页 + 中心转圈。 */
+let busyTimer = null, busyDepth = 0;
+function busyOn(text, immediate = false) {
+  busyDepth++;
+  if (busyDepth > 1) return; // 嵌套操作沿用最外层的提示
+  clearTimeout(busyTimer);
+  const show = () => {
+    const el = $('#busyOverlay'); if (!el) return;
+    const t = $('#busyText'); if (t) t.textContent = text || '正在处理，请稍候…';
+    el.hidden = false;
+  };
+  if (immediate) show(); else busyTimer = setTimeout(show, 400);
+}
+function busyOff() {
+  busyDepth = Math.max(0, busyDepth - 1);
+  if (busyDepth) return;
+  clearTimeout(busyTimer); busyTimer = null;
+  const el = $('#busyOverlay'); if (el) el.hidden = true;
+}
+async function withBusy(promise, text, immediate = false) {
+  busyOn(text, immediate);
+  try { return await promise; } finally { busyOff(); }
 }
 const ic = {
   home: '<svg viewBox="0 0 24 24"><path d="M3 10l9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/></svg>',
@@ -30,6 +54,10 @@ const ic = {
   clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>'
 };
 
+// 密码框右侧的小眼睛：睁眼=当前明文（点一下隐藏），带斜线=当前掩码（点一下显示）。
+const EYE_ON_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 12S5.6 5.6 12 5.6 22.4 12 22.4 12 18.4 18.4 12 18.4 1.6 12 1.6 12z"/><circle cx="12" cy="12" r="3.2"/></svg>';
+const EYE_OFF_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 12S5.6 5.6 12 5.6 22.4 12 22.4 12 18.4 18.4 12 18.4 1.6 12 1.6 12z"/><circle cx="12" cy="12" r="3.2"/><path d="M3.4 3.4l17.2 17.2"/></svg>';
+
 const state = {
   view: 'home', tag: '', tagField: '', comicId: '', q: '', sort: 'added', folderPath: '', collectionId: '',
   boot: null, home: null, comics: [], total: 0, page: 1, pages: 1, detail: null, profile: null, recycle: null, bookmarks: null,
@@ -38,11 +66,15 @@ const state = {
   recBatches: {}, // { [comicId]: { batch:number, pool:Array, items:Array } }
   recPenalty: {}, // { [comicId]: string[] } 从来源批次带过来的「已见未选」作品，本批 -10
   recVisited: [], // 最近进入过的详情 id 栈，用于阻止返回时把已访问批次重新洗牌
-  backStack: [], restoreScroll: 0, reviewDraft: '', pageMemory: {}, pendingResume: null,
+  backStack: [], restoreScroll: 0, reviewDraft: '', reviewDraftFor: '', pageMemory: {}, pendingResume: null,
   recReading: null, recLast: null, recReturn: null,
-  pendingRating: 0, pendingRatingFor: '', leavingDetailGuard: null,
+  leavingDetailGuard: null,
   showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
+  // 详情编辑模式：封面缩放 + 标签 chip 勾选批量删除。width 草稿保存成功才落盘；勾选集仅界面态。
+  detailEditing: false, detailEditId: null, detailDraft: null,
+  detailPicked: null, // { tags:Set, authors:Set, characters:Set, works:Set } 勾选待删的标签
   selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
+  batchIncludeManual: false, // 重抓全库时是否连手动标注的作品一起覆写（只是界面勾选，不写进设置文件）
   moveTarget: 'default',
   bundleDraft: null // 制作编辑弹窗的暂存选择
 };
@@ -207,11 +239,14 @@ async function openRecommended(id) {
     toast(e.message);
   }
 }
-/** 清掉本次进详情留下的临时状态：未发表的评分与书评草稿。 */
+/** 清掉本次进详情留下的临时状态：未发表的书评草稿。
+ *  必须连 DOM 里的 textarea 一起清空：render() 会从 DOM 收拢草稿，
+ *  只清 state 的话，紧接着的重绘又会把旧文字收回来（串到下一部作品 / 已发表却提示未发表）。 */
 function discardDetailDraft() {
+  const box = $('#reviewText');
+  if (box) box.value = '';
   state.reviewDraft = '';
-  state.pendingRating = 0;
-  state.pendingRatingFor = '';
+  state.reviewDraftFor = '';
 }
 /** 离开详情前的守卫：草稿没发表就先问用户，取消则留在原页。 */
 async function confirmLeaveDetail() {
@@ -219,7 +254,7 @@ async function confirmLeaveDetail() {
   if (state.leavingDetailGuard) return state.leavingDetailGuard;
   const box = $('#reviewText');
   const draft = (box ? box.value : (state.reviewDraft || '')).trim();
-  if (!draft) { state.pendingRating = 0; state.pendingRatingFor = ''; return true; }
+  if (!draft) return true;
   state.leavingDetailGuard = askConfirm('离开作品详情',
     '<div style="font-size:13px;color:#666;line-height:1.9">你写了书评但<b>还没有发表</b>，现在离开会丢失这段内容。<br>要继续离开吗？</div>', '仍然离开').then(yes => {
     state.leavingDetailGuard = null;
@@ -410,28 +445,43 @@ function gotoPage(n) {
   closeMenus(); $('#content').scrollTop = 0;
   return render();
 }
+/** 首页每行本数：与后端 /api/home 共用同一钳制规则。 */
+function homePerRow() {
+  return Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+}
+/** 随机推荐显示两行；换一批时按这个数量重抽候选池。 */
+function homeRandomCount() { return homePerRow() * 2; }
 /** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
 async function loadHome() {
   // 随机池只在「刷新 / 换一批」时重新抽取；其余时候按缓存的 id 顺序取回，自动剔除失联作品
   const keepPool = !state.randomRefresh && state.randomPoolIds?.length;
   const h = await api('/api/home' + (keepPool ? '?pool=' + state.randomPoolIds.join(',') : ''));
   state.randomPoolIds = h.random.map(c => c.id);
-  const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
-  h.random = h.random.slice(0, per);
+  h.random = h.random.slice(0, homeRandomCount());
   state.home = h; state.randomRefresh = false;
 }
 let renderToken = 0;
 async function render() {
   const token = ++renderToken;
   const fresh = () => token === renderToken; // 快速切换时丢弃过期的异步结果
-  // 重绘会替换整块 DOM：先留住书评草稿，避免点评分/切标签时把写到一半的内容清空。
+  // 重绘会替换整块 DOM：只从「当前这部作品」的 textarea 收拢草稿，避免切标签时丢字。
+  // reviewDraftFor 记录当前 DOM 属于哪部作品；换作品 / 发表 / 确认离开时会被清掉，
+  // 否则旧文字会被重新收回 state，串到下一部作品或造成「已发表却提示未发表」。
   const draftBox = $('#reviewText');
-  if (draftBox) state.reviewDraft = draftBox.value;
+  if (draftBox && state.view === 'detail' && state.reviewDraftFor === state.comicId) {
+    state.reviewDraft = draftBox.value;
+  }
   const v = state.view;
   const content = $('#content');
+  // 离开详情页时丢弃编辑草稿：只有点「保存修改」才落盘。
+  if (v !== 'detail' && state.detailEditing) {
+    state.detailEditing = false; state.detailEditId = null; state.detailDraft = null; state.detailPicked = null;
+  }
   if (v !== 'settings' && hotkeyCapture) hotkeyCapture = null; // 离开设置页取消录入
   if (v !== 'reader') closeReader();
   if (['recycle', 'bookmarks', 'detail'].includes(v) && state.selectMode) { state.selectMode = false; state.selected.clear(); }
+  // 失败库的选择只对失败库有效：离开这一栏就退出，避免把别的列表也画成可勾选、并弹出失败库操作栏。
+  if (state.selectMode && state.selectKind === 'failed' && v !== 'failed') { state.selectMode = false; state.selected.clear(); }
   try {
     if (v === 'home') { await loadHome(); if (!fresh()) return; content.innerHTML = viewHome(); }
     else if (v === 'recycle') { state.recycle = await api('/api/recycle'); if (!fresh()) return; setListPage(state.recycle?.items?.length || 0); content.innerHTML = viewRecycle(); }
@@ -458,7 +508,6 @@ async function render() {
     }
     else if (v === 'detail') {
       if (state.recommendFor !== state.comicId) state.recommendFor = state.comicId;
-      if (state.pendingRatingFor !== state.comicId) { state.pendingRatingFor = state.comicId; state.pendingRating = 0; }
       const url = '/api/comics/' + encodeURIComponent(state.comicId);
       const [detail] = await Promise.all([api(url)]);
       if (!fresh()) return;
@@ -482,11 +531,12 @@ async function render() {
       state.detail = detail;
       state.recommend = { items: recEntry.items, total: recEntry.pool.length, fallback: !!recEntry.fallback };
       content.innerHTML = viewDetail();
+      state.reviewDraftFor = state.comicId; // 这份 DOM（含 textarea）属于当前作品
     }
     else if (v === 'profile' || v === 'settings') {
       state.profile = await api('/api/profile'); if (!fresh()) return;
       content.innerHTML = v === 'profile' ? viewProfile() : viewSettings();
-      if (v === 'settings') { paintColorPicker(); refreshBatchStatus(); refreshDupStatus(); refreshProxyStatus(); refreshBrowserStatus(); }
+      if (v === 'settings') { paintColorPicker(); refreshBatchStatus(); refreshDupStatus(); refreshProxyStatus(); refreshBrowserStatus(); fillJmAccount(); }
     }
     else {
       const params = new URLSearchParams({ sort: state.sort });
@@ -512,6 +562,10 @@ async function render() {
       content.innerHTML = viewGrid();
     }
   } catch (e) { if (!fresh()) return; content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
+  const globalRefresh = $('#refreshBtn');
+  if (globalRefresh) globalRefresh.title = state.view === 'detail'
+    ? '仅刷新当前作品的数据（阅读进度、收藏、标签等）'
+    : '重新扫描所有书库并更新作品';
   const sc = state.restoreScroll || 0; state.restoreScroll = 0;
   content.scrollTop = sc;
   // 图片会陆续加载，晚一帧再校正一次，确保回到原来的滚动位置
@@ -519,10 +573,12 @@ async function render() {
   $('#content').classList.toggle('select-mode', state.selectMode);
   $('#manageBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'delete');
   $('#moveBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'move');
-  if (state.selectMode) content.insertAdjacentHTML('afterbegin', state.selectKind === 'move' ? moveBar() : deleteBar());
+  if (state.selectMode) content.insertAdjacentHTML('afterbegin',
+    state.selectKind === 'move' ? moveBar() : state.selectKind === 'failed' ? failedSelectBar() : deleteBar());
   setupRecommendCarousel();
   setupBundleCarousel();
   adaptWideCover();
+  setupDetailEdit();
   // 顶部一行：询问是否回到上次翻到的那一页（用户主动点左侧导航进来时才出现）
   const pr = state.pendingResume;
   if (pr && pr.view === state.view && pagedView() && state.page === 1) {
@@ -588,7 +644,7 @@ function card(c, subText, subTitle, fromRec = false) {
 /** 网格列数始终等于设置里的「每行本数」，作品数量不影响封面大小。
  *  单个卡片有最大宽度上限，防止每行本数很少时封面被拉得过大。 */
 function gridOpen() {
-  const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  const per = homePerRow();
   return `<div class="grid" style="--cols:${per};max-width:${per * 480 + (per - 1) * 20}px">`;
 }
 function section(title, list, extra = '') {
@@ -632,14 +688,14 @@ function viewGrid() {
   const tip = history
     ? `<div class="hint" style="margin:0 0 10px">最近读过的作品，按<b>最后阅读时间</b>倒序，最多保留 <b>${historyCap()} 本</b>（可在设置里调整）。点封面看详情可继续阅读；在详情里清空进度后，这本会自动从这里消失。</div>`
     : failed
-    ? '<div class="hint" style="margin:0 0 10px">这里只是把批量抓取失败的作品<b>归到这一栏</b>，<b>文件仍在原来的书库位置</b>，没有移动。其中一部分可能是站点故障导致的误标。失败原因已写入 <b>data/抓取失败名单.txt</b>；修好站点地址后点「重抓失败作品」只重抓这一批（也可到「设置 → 批量抓取」把范围选成失败库），成功的会自动移出，确认不要的可以「移出失败栏」。</div>'
+    ? '<div class="hint" style="margin:0 0 10px">这里只是把批量抓取失败的作品<b>归到这一栏</b>，<b>文件仍在原来的书库位置</b>，没有移动。其中一部分可能是站点故障导致的误标。失败原因已写入 <b>data/抓取失败名单.txt</b>；修好站点地址后点「重抓失败作品」只重抓这一批（也可到「设置 → 批量抓取」把范围选成失败库），成功的会自动移出。确认不要的，点卡片右上角 <b>↩</b> 单部移出，或点「选择移出…」框选几部后一次移出；「全部移出失败栏」是把整库清掉，慎用。</div>'
     : dup
       ? '<div class="hint" style="margin:0 0 10px">这里存放的是从书库里<b>移动</b>出来的那一份实体文件夹（不是复制）。正主仍留在原书库，这里没有多占一份图片。点「对比」并排查看两个文件夹的页数、体积和封面差异，再决定保留哪一份；误判可「移回原书库」。</div>'
       : (state.view === 'favorites' || state.view === 'collection') && (state.boot?.collections || []).length > 1
         ? '<div class="hint" style="margin:0 0 10px">长按卡片约 0.1 秒后拖到左侧收藏夹即可移动；也可用右上角「移动」批量操作。</div>'
         : (inSearch && state.failedCount > 0)
           ? '<div class="hint" style="margin:0 0 10px">搜索结果里标着「抓取失败」的作品已归入抓取失败库，<b>文件仍在原书库位置</b>；点开详情可单独重抓，或到左栏「抓取失败库」批量重抓。</div>' : '';
-  const actions = failed ? '<span class="spacer"></span><button class="btn small" id="failedRetryAll" title="只重抓失败库里的这一批作品，不会抓全库；建议先在设置里换好站点地址">重抓失败作品</button><button class="btn small" id="failedListBtn">打开失败名单</button><button class="btn small primary" id="failedRestoreAll">全部移出失败栏</button>' : '';
+  const actions = failed ? '<span class="spacer"></span><button class="btn small" id="failedRetryAll" title="只重抓失败库里的这一批作品，不会抓全库；建议先在设置里换好站点地址">重抓失败作品</button><button class="btn small" id="failedListBtn">打开失败名单</button><button class="btn small" id="failedRestoreAll" title="把失败库里所有作品都移出失败栏（文件本来就在原书库，不会移动）">全部移出失败栏</button><button class="btn small primary" id="failedSelect" title="框选或点选其中几部，只把选中的移出失败栏">选择移出…</button>' : '';
   return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span>${actions}</div>${tip}${body}${pager()}`;
 }
 /** 检视库卡片：显示重复理由与正主，提供并排对比与移回原书库。 */
@@ -663,14 +719,17 @@ function dupCard(c) {
     <div class="card-sub" title="${esc(keeper?.title || '')}">${sub}</div>
   </div>`;
 }
-/** 失败库卡片：显示失败原因，提供详情与放回原书库。 */
+/** 失败库卡片：显示失败原因，提供详情与放回原书库；选择模式下换成勾选圈。 */
 function failedCard(c) {
   const cover = c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>';
   const reason = state.failedReasons?.get?.(c.id) || '';
-  return `<div class="card dup-card failed-card">
-    <div class="card-cover">${cover}
-      <button class="card-detail" data-detail="${c.id}">详情</button>
-      <button class="card-del" data-failedrestore="${c.id}" title="移出失败栏">↩</button></div>
+  const sel = state.selectMode && state.selectKind === 'failed';
+  const controls = sel
+    ? `<span class="select-dot ${state.selected.has(c.id) ? 'on' : ''}"></span>`
+    : `<button class="card-detail" data-detail="${c.id}">详情</button>
+      <button class="card-del" data-failedrestore="${c.id}" title="移出失败栏">↩</button>`;
+  return `<div class="card dup-card failed-card ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" ${sel ? `data-sel="${c.id}"` : ''}>
+    <div class="card-cover">${cover}${controls}</div>
     <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
     <div class="card-sub" title="${esc(reason)}">${esc(reason || '抓取失败')}</div>
   </div>`;
@@ -1027,7 +1086,7 @@ function viewRecycle() {
       it.code ? '禁漫号 ' + it.code : '',
       it.recycledAt ? '移入 ' + it.recycledAt.slice(0, 10) : '',
       it.orphan ? 'delete/ 中的文件夹（无作品记录）'
-        : [it.pageCount + ' 页', it.rating ? '评分 ' + it.rating + '★' : '', it.reviews ? it.reviews + ' 条书评' : ''].filter(Boolean).join(' · '),
+        : [it.pageCount + ' 页', it.rating ? '评分 ' + it.rating : '', it.reviews ? it.reviews + ' 条书评' : ''].filter(Boolean).join(' · '),
       it.originalPath ? '原位置 ' + it.originalPath : ''
     ].filter(Boolean).join(' · ');
     return `<div class="recycle-row">
@@ -1102,7 +1161,7 @@ function viewProfile() {
     <div class="stat">书评<b>${p.stats.reviews}</b></div><div class="stat">平均评分<b>${p.stats.avgRating || '—'}</b></div></div>
     ${section('我的收藏夹', p.favorites)}
     <div class="section"><h2>我的书评</h2>${p.reviews.length ? p.reviews.map(r => `
-      <div class="review-item"><div class="rhead"><span class="score">${'★'.repeat(r.score || 0)}</span><span>${esc(r.createdAt.slice(0, 10))}</span>
+      <div class="review-item"><div class="rhead"><span>${esc(r.createdAt.slice(0, 10))}</span>
       <span class="chip click" data-detail="${r.comic.id}">${esc(r.comic.title)}</span></div><div class="rtext">${esc(r.text)}</div></div>`).join('') : '<div class="empty" style="padding:26px">还没有写过书评</div>'}</div>`;
 }
 
@@ -1111,6 +1170,18 @@ function viewDetail() {
   const c = state.detail;
   const cov = coverState(c);
   const isBundle = !!c.isBundle;
+  const editing = !!state.detailEditing;
+  // 编辑模式草稿：作品名与封面宽度随「完成编辑」保存；标签沿用原 chip，勾选即时删除。
+  if (editing && state.detailEditId !== c.id) {
+    state.detailEditId = c.id;
+    state.detailDraft = { width: Number(c.coverW) || 0, title: c.title || '' };
+    state.detailPicked = { tags: new Set(), authors: new Set(), characters: new Set(), works: new Set() };
+  }
+  const draft = state.detailDraft || { width: 0 };
+  // 封面宽度：编辑中跟随草稿，否则读作品已保存的值；0 表示用默认列宽。
+  const savedW = Number(c.coverW) || 0;
+  const effW = editing ? (Number(draft.width) || 0) : savedW;
+  const widthStyle = effW ? `;--cov-w:${Math.max(160, Math.min(1200, effW))}px` : '';
   const tags = visibleMeta(c.tags, 'tags');
   // 合集标签是成员并集，可能很多：一律全部铺开、自然换行，不做折叠；普通作品默认铺 2–3 行。
   const shown = isBundle ? tags : (state.showAllTags ? tags : tags.slice(0, DETAIL_TAGS_SHOWN));
@@ -1118,8 +1189,17 @@ function viewDetail() {
   const delChip = (t, kind) => `<span class="chip click" data-searchtag="${esc(t)}" data-kind="${kind}" title="${esc(t)}">${esc(t)}<span class="chip-del" data-deltag="${esc(t)}" data-delkind="${kind}" title="从这部作品删除">×</span></span>`;
   // 合集标签同样可编辑：✎ 改名 / × 删除都同步到合集内所有分册（有的改/删，没有的补上）。
   const bundleChip = (t, kind) => `<span class="chip click" data-searchtag="${esc(t)}" data-kind="${kind}" title="${esc(t)}">${esc(t)}<span class="chip-edit" data-bundleedit="${esc(t)}" data-delkind="${kind}" title="改名（合集内所有分册同步）">✎</span><span class="chip-del" data-bundledel="${esc(t)}" data-delkind="${kind}" title="从合集内所有分册删除">×</span></span>`;
-  const chips = (arr, kind) => visibleMeta(arr, kind).map(t => isBundle ? bundleChip(t, kind) : delChip(t, kind)).join('') +
-    `<span class="chip add" data-addfield="${kind}">+</span>`;
+  // 编辑模式：保持原来的 chip 外观，只是整颗可勾选（前面带方框），用来批量删除；不再有 × / ✎ / 搜索。
+  const picked = (kind, t) => !!(state.detailPicked?.[kind]?.has(t));
+  const pickChip = (t, kind) => `<button type="button" class="chip pick ${picked(kind, t) ? 'on' : ''}" data-picktag="${esc(t)}" data-pickfield="${kind}" title="选中后可批量删除「${esc(t)}」"><span class="pick-box">${picked(kind, t) ? '✓' : ''}</span>${esc(t)}</button>`;
+  const chips = (arr, kind) => {
+    const vals = visibleMeta(arr, kind);
+    if (editing) return vals.map(t => pickChip(t, kind)).join(''); // 编辑态不铺 + 添加，专注批量删除
+    return vals.map(t => isBundle ? bundleChip(t, kind) : delChip(t, kind)).join('') +
+      `<span class="chip add" data-addfield="${kind}">+</span>`;
+  };
+  const pickedCount = editing && state.detailPicked
+    ? Object.values(state.detailPicked).reduce((n, s) => n + s.size, 0) : 0;
   // 标题右侧的醒目收藏按键：一眼可见，点击可切换 / 选择收藏夹；失联且未收藏时禁用（后端不允许）。
   const favBtn = c.lost && !c.favorite
     ? `<button class="detail-fav" disabled title="失联作品无法收藏"><span class="heart">♡</span><span>收藏</span></button>`
@@ -1153,33 +1233,59 @@ function viewDetail() {
         <button class="btn small" data-clearprogress="${esc(c.id)}">清空进度</button>
         ${c.lastRead ? `<span class="dp-last">上次阅读 ${esc(String(c.lastRead).slice(0, 10))}</span>` : ''}</div>
     </div>` : '';
-  // 作品名就在上方大标题里，不再单列一行字段；改名入口挪到标题右侧的小按钮。
-  const titleEditBtn = isBundle ? '' : `<button type="button" class="detail-edit-title" data-addfield="title" title="修改作品名（会同步重命名磁盘文件夹）">✎ 改名</button>`;
+  // 编辑模式开关：作品名、封面大小、标签都在这里统一处理；离开时不保存草稿。
+  const editToggle = `<button type="button" class="detail-edit-title ${editing ? 'on' : ''}" id="detailEditToggle" title="${editing ? '退出编辑模式（放弃未保存的修改）' : '编辑作品名、封面大小与标签'}">${editing ? '✓ 完成编辑' : '✎ 编辑模式'}</button>`;
+  // 编辑条：作品名与封面缩放点「完成编辑」保存；标签 chip 勾选后即时批量删除。
+  const editBar = editing ? `<div class="detail-edit-bar">
+      <b>编辑模式</b><span>改作品名 / 拖动封面右下角调整大小；点标签勾选，批量删除立即生效。</span>
+      <button class="btn primary small" id="detailEditSave">完成编辑</button>
+      <button class="btn small" id="detailEditCancel">放弃</button></div>` : '';
+  // 作品名编辑框：单部作品可改，保存时同步重命名磁盘文件夹；合集名称仍在合集编辑里改。
+  const titleEditor = editing && !isBundle ? `<div class="detail-title-editor">
+      <label for="detailTitleInput">作品名</label>
+      <input type="text" id="detailTitleInput" maxlength="120" value="${esc(draft.title ?? c.title)}" placeholder="作品名（保存时同步重命名文件夹）">
+    </div>` : '';
+  // 批量删除工具条：显示已选数量，提供全选/清空当前四类标签、删除选中。
+  const pickBar = editing ? `<div class="detail-pick-bar">
+      <span>已选 <b id="detailPickedCount">${pickedCount}</b> 个标签</span>
+      <button class="btn small" id="detailPickAll">全选四类标签</button>
+      <button class="btn small" id="detailPickNone">清空选择</button>
+      <button class="btn danger small" id="detailPickDelete" ${pickedCount ? '' : 'disabled'}>删除选中</button></div>` : '';
+  // 编辑模式下封面控制：滑块 / 数字 / 重置，与拖拽手柄实时同步。
+  const coverEditor = editing ? `<div class="cover-resize-bar">
+      <span>宽度</span><input type="range" id="coverWidthRange" min="160" max="1200" step="4" value="${effW || 340}">
+      <input type="number" id="coverWidthNum" min="160" max="1200" value="${effW || 340}" aria-label="封面宽度（像素）"><span>px</span>
+      <button type="button" class="cover-tool" id="coverWidthReset" title="恢复默认宽度">重置</button></div>` : '';
+  const resizeHandle = editing ? '<span class="cover-resize-handle" id="coverResizeHandle" title="拖动调整封面大小（左右方向）">↔</span>' : '';
   // 详情页只留一个「返回」：统一走导航历史栈，栈顶是什么就回什么
   // （搜索/列表 → 回那个界面；从另一部作品跳过来 → 回上一本详情）。
   return `<button class="detail-back" data-back>‹ 返回</button>
   <div class="detail-head ${isBundle ? '' : 'single'}"><div class="detail-title">${esc(c.title)}</div>
-    <div class="detail-head-actions">${titleEditBtn}${favBtn}</div></div>
+    <div class="detail-head-actions">${editToggle}${favBtn}</div></div>
   ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。可在左栏「回收站」一键还原，或彻底清空释放磁盘空间。</div>` : ''}
   ${inBundle}
-  <div class="detail ${coverClass(c)}${c.isBundle ? ' has-bundle' : ''}" style="${coverStyle(c)}">
+  <div class="detail ${coverClass(c)}${c.isBundle ? ' has-bundle' : ''}${editing ? ' editing' : ''}${effW ? ' custom-w' : ''}" style="${coverStyle(c)}${widthStyle}">
     <div class="detail-cover">${c.lost ? '<div class="detail-lost">关联漫画已失联</div>'
       : c.isBundle ? (() => {
         const imgs = (c.bundleCovers || []).slice(0, 5);
-        return imgs.length ? `<div class="bundle-stack detail-stack">${imgs.map((src, i) => `<img class="bundle-sheet sheet-${i}" src="${src}" alt="">`).join('')}<span class="bundle-badge">${c.bundleCount || imgs.length} 部</span></div>` : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '');
+        return imgs.length ? `<div class="bundle-stack detail-stack">${imgs.map((src, i) => `<img class="bundle-sheet sheet-${i}" src="${src}" alt="">`).join('')}<span class="bundle-badge">${c.bundleCount || imgs.length} 部</span></div>` : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '<div class="detail-nocover">无封面</div>');
       })()
-      : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '')}
+      : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '<div class="detail-nocover">无封面</div>')}
+      ${resizeHandle}
       <div class="cover-foot">${c.isBundle ? `${bundleItems.length} 部作品` : `${c.chapters?.length || 1} 个章节`} · 共 ${c.pageCount} 页
       <div class="chapter-list">${(c.chapters || []).map(ch => `<span class="chip click" data-chapter="${ch.start}">${esc(ch.name)} (${ch.count})</span>`).join('')}</div>
-      <div class="cover-tools"><button type="button" class="cover-tool" data-coverrotate="${c.id}" title="顺时针旋转封面 90°（当前 ${cov.rot}°）">↻ 旋转</button><button type="button" class="cover-tool ${cov.mirror ? 'on' : ''}" data-covermirror="${c.id}" title="左右镜像封面（当前${cov.mirror ? '已' : '未'}镜像）">⇋ 镜像</button><span class="cover-state">${cov.rot}°${cov.mirror ? ' · 已镜像' : ''}</span></div></div>
+      <div class="cover-tools"><button type="button" class="cover-tool" data-coverrotate="${c.id}" title="顺时针旋转封面 90°（当前 ${cov.rot}°）">↻ 旋转</button><button type="button" class="cover-tool ${cov.mirror ? 'on' : ''}" data-covermirror="${c.id}" title="左右镜像封面（当前${cov.mirror ? '已' : '未'}镜像）">⇋ 镜像</button><span class="cover-state">${cov.rot}°${cov.mirror ? ' · 已镜像' : ''}</span></div>
+      ${coverEditor}</div>
     </div>
     <div class="detail-info">
+      ${editBar}${titleEditor}${pickBar}
       <div class="field"><label>禁漫号</label><div class="field-values"><span class="code-text">${esc(c.code || '—')}</span>
-        ${isBundle ? '' : '<span class="chip add" data-addfield="code">编辑</span>'}</div></div>
+        ${isBundle || editing ? '' : '<span class="chip add" data-addfield="code">编辑</span>'}</div></div>
       <div class="field"><label>原作</label><div class="field-values">${chips(c.works, 'works')}</div></div>
       <div class="field"><label>登场人物</label><div class="field-values">${chips(c.characters, 'characters')}</div></div>
-      <div class="field"><label>分类标签</label><div class="field-values">${isBundle
-        ? tags.map(t => bundleChip(t, 'tags')).join('') + '<span class="chip add" data-addfield="tags">+</span>'
+      <div class="field"><label>分类标签</label><div class="field-values">${editing
+        ? chips(c.tags, 'tags')
+        : isBundle ? tags.map(t => bundleChip(t, 'tags')).join('') + '<span class="chip add" data-addfield="tags">+</span>'
         : shown.map(t => delChip(t, 'tags')).join('') + '<span class="chip add" data-addfield="tags">+</span>'
           + (tags.length > DETAIL_TAGS_SHOWN ? `<button type="button" class="chip all" id="toggleTags">${state.showAllTags ? '收起' : '显示全部'}</button>` : '')}</div></div>
       <div class="field"><label>作者</label><div class="field-values">${chips(c.authors, 'authors')}</div></div>
@@ -1197,12 +1303,10 @@ function viewDetail() {
       </div>
       ${c.description ? `<div class="description">${esc(c.description)}</div>` : '<div class="description" style="color:#bbb">暂无叙述。</div>'}
       <div class="detail-sep"></div>
-      <div class="section" style="margin-bottom:8px"><h2>我的评分与书评</h2></div>
-      <div class="stars" id="stars">${[1, 2, 3, 4, 5].map(n => `<span class="star ${n <= (state.pendingRating || c.rating || 0) ? 'on' : ''}" data-star="${n}">★</span>`).join('')}
-        ${(state.pendingRating || c.rating) ? `<span class="rating-hint">${state.pendingRating ? state.pendingRating + '.0 分（未发表，发表书评后生效）' : c.rating + '.0 分'}</span>` : ''}</div>
-      <div class="review-box" id="reviewBox"><textarea id="reviewText" placeholder="写下你的书评…">${esc(state.reviewDraft || '')}</textarea>
+      <div class="section" style="margin-bottom:8px"><h2>我的书评</h2></div>
+      <div class="review-box" id="reviewBox"><textarea id="reviewText" placeholder="写下你的书评…">${esc(state.reviewDraftFor === c.id ? (state.reviewDraft || '') : '')}</textarea>
         <div class="row"><button class="btn primary small" id="submitReview">发表书评</button></div></div>
-      <div id="reviewList">${(c.reviews || []).map(r => `<div class="review-item"><div class="rhead"><span class="score">${'★'.repeat(r.score || 0)}</span>
+      <div id="reviewList">${(c.reviews || []).map(r => `<div class="review-item"><div class="rhead">
         <span>${esc(r.createdAt.slice(0, 10))}</span><span class="del" data-delreview="${r.id}">删除</span></div>
         <div class="rtext">${esc(r.text)}</div></div>`).join('')}</div>
     </div>
@@ -1217,6 +1321,58 @@ async function clearReadProgress(id) {
     if (state.view === 'detail' && state.detail?.id === id) await go('detail', { comicId: id }, true);
     toast('阅读进度已清空');
   } catch (e) { toast('清空失败：' + (e.message || '未知错误')); }
+}
+
+/* ---------------- 详情：静默刷新 ----------------
+ * 阅读器是覆盖层，退出时底层详情 DOM 不会重绘；进度/收藏/评分写到后端后，
+ * 界面仍停留在进入详情那一刻的旧数据，必须再点一次按钮才刷新。
+ * 这里统一做「只重拉数据 + 重绘详情区」，不动导航栈 / 页码 / 推荐批次 / 滚动位置。 */
+let detailRefreshToken = 0;
+async function refreshDetail(opts = {}) {
+  if (state.view !== 'detail' || !state.comicId) return null;
+  // 编辑模式有未保存草稿：自动刷新一律跳过；只有用户手动点刷新才提示。
+  if (state.detailEditing) {
+    if (opts.manual) toast('请先完成编辑或放弃修改，再刷新详情');
+    return null;
+  }
+  // 自动刷新时若正在输入（书评/标签），别抢焦点、别重建输入框。
+  if (!opts.manual) {
+    const a = document.activeElement;
+    if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) return null;
+    const ov = $('#overlay');
+    if (ov && !ov.hidden) return null;
+    if (reader) return null;
+  }
+  const id = state.comicId;
+  const token = ++detailRefreshToken;
+  // 先收拢正在输入的书评草稿，重绘后原样填回；只认当前作品的输入框。
+  const draftBox = $('#reviewText');
+  if (draftBox && state.reviewDraftFor === id) state.reviewDraft = draftBox.value;
+  try {
+    const detail = await api('/api/comics/' + encodeURIComponent(id));
+    // 期间切走了作品或界面、或有更新的刷新请求，丢弃这次结果。
+    if (token !== detailRefreshToken || state.view !== 'detail' || state.comicId !== id) return null;
+    // 合集成员变更等边界：交给正常导航流程处理，这里不擅自跳转。
+    if (detail.bundleInfo?.id && detail.bundleInfo.id !== id && !state.fromBundle) {
+      return go('detail', { comicId: detail.bundleInfo.id }, true);
+    }
+    const content = $('#content');
+    const sc = content.scrollTop;
+    state.detail = detail;
+    content.innerHTML = viewDetail();
+    state.reviewDraftFor = id;
+    content.scrollTop = sc; // 保留用户当前滚动位置
+    setupRecommendCarousel();
+    setupBundleCarousel();
+    adaptWideCover();
+    setupDetailEdit();
+    renderNav(); // 收藏数等左栏徽标可能变化
+    if (opts.manual) toast('详情已刷新');
+    return detail;
+  } catch (e) {
+    if (opts.manual) toast('刷新失败：' + (e.message || '未知错误'));
+    return null; // 自动刷新静默失败，不打扰用户
+  }
 }
 
 /* ---------------- 相似推荐：批号 + 权重分档 ----------------
@@ -1341,6 +1497,159 @@ async function setCoverTransform(id, patch) {
     await go('detail', { comicId: id }, true);
     toast('封面方向已更新');
   } catch (e) { toast('调整失败：' + (e.message || '未知错误')); }
+}
+
+/* ---------------- 详情：编辑模式（封面缩放 + 标签批量编辑） ---------------- */
+/** 编辑模式的宽度钳制：160–1200px，与后端 /cover 的保存范围一致。 */
+function clampCoverW(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.max(160, Math.min(1200, Math.round(n))) : 0;
+}
+function toggleDetailEdit() {
+  if (state.detailEditing) return saveDetailEdit();
+  if (!state.detail || state.detail.lost) return toast('失联作品无法编辑');
+  state.detailEditing = true;
+  state.detailEditId = null; // 强制重新取草稿
+  return render();
+}
+function cancelDetailEdit() {
+  state.detailEditing = false; state.detailEditId = null; state.detailDraft = null; state.detailPicked = null;
+  return render();
+}
+const DETAIL_PICK_FIELDS = ['works', 'characters', 'tags', 'authors'];
+/** 封面宽度：编辑模式里只改草稿和即时样式，点「完成编辑」才落盘。 */
+function setDetailCoverWidth(v) {
+  const w = clampCoverW(v);
+  if (!state.detailEditing || !state.detailDraft) return;
+  state.detailDraft.width = w;
+  const detail = document.querySelector('#content .detail');
+  const range = $('#coverWidthRange'), num = $('#coverWidthNum');
+  if (range) range.value = String(w || 160);
+  if (num) num.value = String(w || 160);
+  if (!detail) return;
+  detail.classList.toggle('custom-w', !!w);
+  if (w) detail.style.setProperty('--cov-w', w + 'px');
+  else detail.style.removeProperty('--cov-w');
+}
+/** "完成编辑"：保存作品名与封面宽度并退出；标签删除在勾选时就已即时落库。 */
+async function saveDetailEdit() {
+  const c = state.detail, draft = state.detailDraft;
+  if (!c || !draft) return cancelDetailEdit();
+  const width = clampCoverW(draft.width);
+  const title = String(draft.title ?? '').trim();
+  if (!c.isBundle && !title) return toast('作品名不能为空');
+  let renamedFolder = false;
+  try {
+    if (!c.isBundle && title !== c.title) {
+      const r = await api('/api/comics/' + encodeURIComponent(c.id) + '/meta',
+        { method: 'POST', body: { title, renameFolder: true } });
+      renamedFolder = !!r?.renamedFolder;
+    }
+    if (width !== (Number(c.coverW) || 0)) {
+      await api('/api/comics/' + encodeURIComponent(c.id) + '/cover',
+        { method: 'POST', body: { width: width || null } });
+    }
+    state.detailEditing = false; state.detailEditId = null; state.detailDraft = null; state.detailPicked = null;
+    await go('detail', { comicId: c.id }, true);
+    toast(renamedFolder ? '编辑完成，作品名与文件夹已更新' : '编辑完成');
+  } catch (e) { toast('保存失败：' + (e.message || '未知错误')); }
+}
+/** 切换一颗标签 chip 的勾选状态，只更新这一颗与计数，不重绘整页。 */
+function toggleDetailPick(field, name) {
+  if (!state.detailEditing || !state.detailPicked?.[field]) return;
+  const set = state.detailPicked[field];
+  set.has(name) ? set.delete(name) : set.add(name);
+  const chip = document.querySelector(`#content [data-pickfield="${CSS.escape(field)}"][data-picktag="${CSS.escape(name)}"]`);
+  if (chip) {
+    chip.classList.toggle('on', set.has(name));
+    const box = chip.querySelector('.pick-box');
+    if (box) box.textContent = set.has(name) ? '✓' : '';
+  }
+  updateDetailPickCount();
+}
+function updateDetailPickCount() {
+  const n = DETAIL_PICK_FIELDS.reduce((s, f) => s + (state.detailPicked?.[f]?.size || 0), 0);
+  const el = $('#detailPickCount'), btn = $('#detailPickDelete');
+  if (el) el.textContent = String(n);
+  if (btn) btn.disabled = n === 0;
+}
+/** 全选 / 取消当前作品四类字段的全部标签。 */
+function togglePickAll() {
+  if (!state.detailEditing || !state.detailPicked || !state.detail) return;
+  const c = state.detail;
+  const all = DETAIL_PICK_FIELDS.flatMap(f => visibleMeta(c[f], f));
+  const picked = DETAIL_PICK_FIELDS.reduce((s, f) => s + state.detailPicked[f].size, 0);
+  const shouldSelect = picked < all.length;
+  for (const f of DETAIL_PICK_FIELDS) {
+    state.detailPicked[f] = new Set(shouldSelect ? visibleMeta(c[f], f) : []);
+  }
+  document.querySelectorAll('#content [data-picktag]').forEach(chip => {
+    const on = state.detailPicked[chip.dataset.pickfield]?.has(chip.dataset.picktag);
+    chip.classList.toggle('on', !!on);
+    const box = chip.querySelector('.pick-box');
+    if (box) box.textContent = on ? '✓' : '';
+  });
+  updateDetailPickCount();
+}
+/** 批量删除勾选的标签：普通作品走 /meta 整体写回，合集逐字段走 /bundleMeta remove。 */
+async function deletePickedTags() {
+  if (!state.detailEditing || !state.detailPicked || !state.detail) return;
+  const c = state.detail;
+  const jobs = DETAIL_PICK_FIELDS.filter(f => state.detailPicked[f].size).map(f => ({ field: f, names: [...state.detailPicked[f]] }));
+  if (!jobs.length) return toast('请先勾选要删除的标签');
+  const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' };
+  try {
+    if (c.isBundle) {
+      const url = '/api/comics/' + encodeURIComponent(c.id) + '/bundleMeta';
+      for (const { field, names } of jobs) {
+        for (const name of names) {
+          await api(url, { method: 'POST', body: { op: 'remove', field, value: name } });
+        }
+      }
+    } else {
+      const payload = {};
+      for (const { field, names } of jobs) {
+        const cur = visibleMeta(c[field], field);
+        payload[field] = cur.filter(x => !names.some(n => n.toLowerCase() === String(x).toLowerCase()));
+      }
+      await api('/api/comics/' + encodeURIComponent(c.id) + '/meta', { method: 'POST', body: payload });
+    }
+    const total = jobs.reduce((s, j) => s + j.names.length, 0);
+    for (const f of DETAIL_PICK_FIELDS) state.detailPicked[f].clear();
+    await go('detail', { comicId: c.id }, true); // 重绘后回到编辑态（state.detailEditing 仍为 true）
+    toast(`已删除 ${total} 个${jobs.length === 1 ? label[jobs[0].field] : '标签'}`);
+  } catch (e) { toast('删除失败：' + (e.message || '未知错误')); }
+}
+/** 绑定编辑模式的拖拽手柄、滑块与数字输入（每次 render 后调用）。 */
+function setupDetailEdit() {
+  const titleInput = $('#detailTitleInput');
+  if (titleInput) titleInput.oninput = () => {
+    if (state.detailEditing && state.detailDraft) state.detailDraft.title = titleInput.value;
+  };
+  const detail = document.querySelector('#content .detail.editing');
+  const handle = $('#coverResizeHandle');
+  const range = $('#coverWidthRange'), num = $('#coverWidthNum');
+  if (!detail || !handle) return;
+  if (range) range.oninput = () => setDetailCoverWidth(range.value);
+  if (num) num.onchange = () => setDetailCoverWidth(num.value);
+  let startX = 0, startW = 0;
+  handle.onpointerdown = e => {
+    e.preventDefault();
+    startX = e.clientX;
+    startW = Number(state.detailDraft?.width) || Math.round(detail.querySelector('.detail-cover').getBoundingClientRect().width) || 340;
+    handle.setPointerCapture(e.pointerId);
+    detail.classList.add('resizing');
+    const move = ev => setDetailCoverWidth(startW + (ev.clientX - startX));
+    const end = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+      detail.classList.remove('resizing');
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  };
 }
 
 /* ---------------- 详情：相似推荐滚动 ---------------- */
@@ -1813,7 +2122,7 @@ async function addLocalFile() {
 async function importPath(folder) {
   toast('正在检查书库…');
   try {
-    const pv = await api('/api/library/preview', { method: 'POST', body: { path: folder } });
+    const pv = await withBusy(api('/api/library/preview', { method: 'POST', body: { path: folder } }), '正在检查书库…');
     if (pv.errors?.length && !pv.entries?.length) return toast(pv.errors.join('; '));
     let skip = true;
     if (pv.conflictCount) {
@@ -1823,11 +2132,11 @@ async function importPath(folder) {
     }
     // 有压缩包时告知将要发生的自动处理（全自动，不额外要求确认）。
     if (pv.archiveCount) toast(`检测到 ${pv.archiveCount} 个压缩包，正在解压并按禁漫号抓取作品名…`);
-    const r = await api('/api/library/add', {
+    const r = await withBusy(api('/api/library/add', {
       method: 'POST',
       body: { path: folder, skipDuplicates: skip, overwrite: !skip, onlineMetadata: true }
-    });
-    await bootstrap();
+    }), '正在解压并加载漫画…');
+    await withBusy(bootstrap(), '正在整理书库…');
     go('library');
     let msg = r.added ? `已加载 ${r.added} 部漫画${r.skipped ? `，跳过 ${r.skipped} 部重复` : ''}` : '没有找到新的漫画文件夹';
     if (r.archives?.total) {
@@ -2036,7 +2345,7 @@ function paintBundleEditor() {
   if (!d) return;
   const body = `<div class="bundle-editor">
     <div class="form-row"><label>合集名称</label><input type="text" id="bundleTitle" maxlength="120" value="${esc(d.title)}" placeholder="例如：海贼王 全彩版"></div>
-    <div class="bundle-sec"><b>分册顺序（第 1 部在最前）</b><span class="hint" style="margin:0">点 ↑↓ 调整顺序，点 × 移出合集</span></div>
+    <div class="bundle-sec"><b>分册顺序（第 1 部在最前）</b><span class="hint" style="margin:0">按住 ⋮⋮ 拖动排序（也可点 ↑↓），点 × 移出合集</span></div>
     <div id="bundleChosen" class="bundle-chosen"></div>
     <div class="bundle-sec"><b>从书库添加作品</b></div>
     <input type="search" id="bundleSearch" class="bundle-search" placeholder="搜索作品名或禁漫号" value="${esc(d.q)}">
@@ -2062,11 +2371,115 @@ function paintBundleChosen() {
   box.innerHTML = d.ids.length ? d.ids.map((id, i) => {
     const c = knownComic(id);
     const name = d.names?.[id] || c?.title || id;
-    return `<div class="bundle-row"><span class="br-no">${i + 1}</span><span class="br-name">${esc(name)}</span>
+    // 整行可拖拽重排：按住左侧把手上下拖动即可换位，不必再一步步按 ↑↓。
+    // 注意不要用 HTML5 原生 draggable——它会跟页面其它拖拽抢事件，出现消失/闪烁。
+    return `<div class="bundle-row" data-bdrag="${i}"><span class="br-grip" title="按住拖动调整顺序">⋮⋮</span><span class="br-no">${i + 1}</span><span class="br-name">${esc(name)}</span>
       <button class="br-btn" data-bmove="${i}" data-dir="-1" ${i === 0 ? 'disabled' : ''} title="上移">↑</button>
       <button class="br-btn" data-bmove="${i}" data-dir="1" ${i === d.ids.length - 1 ? 'disabled' : ''} title="下移">↓</button>
       <button class="br-btn danger" data-bremove="${i}" title="移出">×</button></div>`;
   }).join('') : '<div class="hint" style="margin:0">还没有选作品，请在下面搜索并添加（至少 2 部）。</div>';
+  setupBundleDrag();
+}
+/** 分册顺序拖拽：自己用 pointer 事件实现，不碰 HTML5 原生 DnD。
+ *  原生 draggable 会接管鼠标、跟页面其它拖拽抢事件，表现为行消失/闪烁/和别的组件串联；
+ *  这里只移动「幽灵行 + 插入线」，原列表布局始终不动，所以不会抖。 */
+function setupBundleDrag() {
+  const box = $('#bundleChosen');
+  if (!box) return;
+  box.querySelectorAll('.bundle-row').forEach(row => {
+    row.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;             // 只认左键
+      if (e.target.closest('button')) return; // ↑↓× 按钮照常点击
+      startBundleRowDrag(e, row, box);
+    });
+  });
+}
+
+function startBundleRowDrag(e, row, box) {
+  const d = state.bundleDraft;
+  if (!d || d.ids.length < 2) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const rows = [...box.querySelectorAll('.bundle-row')];
+  const from = Number(row.dataset.bdrag);
+  const startY = e.clientY;
+  const startX = e.clientX;
+  const rect = row.getBoundingClientRect();
+  let slot = from, lastY = startY, raf = 0, active = false, paintedSlot = -1;
+  let ghost = null, marker = null;
+
+  // 插入槽位：0=第1行前，i=第i行前，n=最后一行后。
+  const slotAt = y => {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i].getBoundingClientRect();
+      if (y < r.top + r.height / 2) return i;
+    }
+    return rows.length;
+  };
+  const paintMarker = s => {
+    if (!marker || s === paintedSlot) return; // 落点没变就不重写，避免每帧都动 DOM
+    paintedSlot = s;
+    const br = box.getBoundingClientRect();
+    const y = (s >= rows.length
+      ? rows[rows.length - 1].getBoundingClientRect().bottom
+      : rows[s].getBoundingClientRect().top) - br.top + box.scrollTop;
+    marker.style.transform = `translateY(${Math.max(0, y)}px)`;
+  };
+  // 超过 4px 才真正开始拖：纯粹单击（想看名字/点滚动）不会闪一下淡影。
+  const begin = () => {
+    active = true;
+    ghost = row.cloneNode(true);
+    ghost.className = 'bundle-row bundle-ghost';
+    ghost.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;margin:0;pointer-events:none;z-index:10001`;
+    document.body.appendChild(ghost);
+    row.classList.add('dragging'); // 原位留淡影占位，布局不塌
+    marker = document.createElement('div');
+    marker.className = 'bundle-drop-line';
+    box.appendChild(marker);
+    document.body.classList.add('bundle-dragging');
+    paintMarker(slot);
+  };
+  const autoScroll = () => {
+    const br = box.getBoundingClientRect(), edge = 28;
+    if (lastY < br.top + edge) box.scrollTop -= 12;
+    else if (lastY > br.bottom - edge) box.scrollTop += 12;
+  };
+  const frame = () => {
+    raf = 0;
+    if (!active) return;
+    ghost.style.transform = `translateY(${lastY - startY}px)`;
+    autoScroll();
+    slot = slotAt(lastY);
+    paintMarker(slot);
+  };
+  const onMove = ev => {
+    lastY = ev.clientY;
+    if (!active) {
+      if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+      begin();
+    }
+    if (!raf) raf = requestAnimationFrame(frame);
+  };
+  const finish = ev => {
+    row.removeEventListener('pointermove', onMove);
+    row.removeEventListener('pointerup', finish);
+    row.removeEventListener('pointercancel', finish);
+    if (raf) cancelAnimationFrame(raf);
+    if (ghost) ghost.remove();
+    if (marker) marker.remove();
+    row.classList.remove('dragging');
+    document.body.classList.remove('bundle-dragging');
+    try { row.releasePointerCapture?.(ev.pointerId); } catch (_) {}
+    if (!active) return;                               // 只是单击，什么都不做
+    if (slot === from || slot === from + 1) return;    // 原地或紧邻原位，不动
+    const [moved] = d.ids.splice(from, 1);
+    d.ids.splice(slot > from ? slot - 1 : slot, 0, moved);
+    paintBundleChosen();
+  };
+  try { row.setPointerCapture(e.pointerId); } catch (_) {}
+  row.addEventListener('pointermove', onMove);
+  row.addEventListener('pointerup', finish);
+  row.addEventListener('pointercancel', finish);
 }
 function paintBundleCandidates() {
   const d = state.bundleDraft, box = $('#bundleCands');
@@ -2146,6 +2559,16 @@ function enterSelectMode(kind = 'delete') {
 function exitSelectMode() {
   state.selectMode = false; state.selected.clear(); render();
 }
+/** 失败库选择模式：只对选中的那几部动手，不必整库清掉。 */
+function failedSelectBar() {
+  const n = state.selected.size;
+  return `<div class="delete-bar"><b>选择模式</b><span class="db-hint">框选或点圆圈选择作品，可只移出/只重抓所选（文件本来就在原书库，移出不会移动文件）</span>
+    <span class="spacer"></span><span class="sel-count">已选 <b id="selCount">${n}</b> 部</span>
+    <button class="btn small" id="selAll">全选本页</button>
+    <button class="btn small" id="failedRetrySel" ${n ? '' : 'disabled'}>重抓所选</button>
+    <button class="btn small primary" id="failedRestoreSel" ${n ? '' : 'disabled'}>移出所选</button>
+    <button class="btn small" id="exitSelect">退出</button></div>`;
+}
 function moveBar() {
   const n = state.selected.size;
   const cols = state.boot?.collections || [];
@@ -2186,6 +2609,10 @@ function updateSelectionUI() {
   }
   const bs = $('#bundleSelected');
   if (bs) bs.disabled = n < 2;
+  // 失败库选择栏：没选任何作品时两个动作都不可点
+  const fr = $('#failedRestoreSel'), fx = $('#failedRetrySel');
+  if (fr) { fr.disabled = !n; fr.textContent = n ? `移出所选 (${n})` : '移出所选'; }
+  if (fx) { fx.disabled = !n; fx.textContent = n ? `重抓所选 (${n})` : '重抓所选'; }
 }
 async function deleteSelected() {
   const ids = [...state.selected];
@@ -2508,16 +2935,20 @@ async function restoreFailedItems(ids) {
   if (!yes) return;
   try {
     const r = await api('/api/failed/restore', { method: 'POST', body: { ids } });
+    state.selectMode = false; state.selected.clear();
     await bootstrap(); await render();
     toast(`已移出失败栏 ${r.restored.length} 部（文件留在原书库）` + (r.failed.length ? `，${r.failed.length} 部失败：${r.failed.map(f => f.error).join('；')}` : ''));
   } catch (e) { toast(e.message); }
 }
-/** 失败栏一键重抓：清标记 → 回到待抓取列表 → 启动批量抓取，并跳到设置页看进度。 */
-async function retryFailedItems() {
+/** 失败栏重抓：清标记 → 回到待抓取列表 → 启动批量抓取，并跳到设置页看进度。
+ *  传 ids 时只重抓这几部（选择模式下「重抓所选」），不传则整库。 */
+async function retryFailedItems(ids) {
   try {
-    const r = await api('/api/failed/retry', { method: 'POST', body: {} });
+    const body = Array.isArray(ids) && ids.length ? { ids } : {};
+    const r = await api('/api/failed/retry', { method: 'POST', body });
     if (!r.started) return toast(r.message || '没有需要重抓的作品');
-    toast(`已移出失败栏 ${r.restored || 0} 部，开始重抓失败库 ${r.total} 部`);
+    state.selectMode = false; state.selected.clear();
+    toast(`已移出失败栏 ${r.restored || 0} 部，开始重抓 ${r.total} 部`);
     await bootstrap();
     await go('settings');
     const sc = $('#batchScope'); if (sc) sc.value = 'failed';
@@ -2989,6 +3420,19 @@ function viewSettings() {
       <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
       <div class="hint" style="margin:-4px 0 10px 120px"><code>{code}</code> 会被替换成禁漫号；直接按编号打不开详情页时，会用这个路径做站内搜索兜底。</div>
       <div class="detail-sep" style="margin:6px 0 14px"></div>
+      <div class="form-row"><label>禁漫账号</label><input type="text" id="setJmUser" placeholder="用户名 / 邮箱" autocomplete="off" value="${esc(s.jmUser || '')}"></div>
+      <div class="form-row"><label>密码</label>
+        <input type="text" id="setJmPass" autocomplete="off" placeholder="未设置">
+        <button class="btn small eye-btn" id="jmPassEye" type="button" title="隐藏密码" aria-label="显示或隐藏密码">${EYE_OFF_ICON}</button>
+      </div>
+      <div class="form-row" style="margin:6px 0 12px"><label>&nbsp;</label>
+        <button class="btn small primary" id="jmSaveBtn">保存账号</button>
+        <button class="btn small" id="jmTestBtn">测试登录</button>
+        <button class="btn small danger" id="jmClearBtn" ${s.jmPassSet ? '' : 'disabled'}>清除账号</button>
+        <span class="hint" id="jmResult" style="margin:0">${s.jmPassSet ? '已配置，抓取以登录态进行' : '未填账号时，也可以直接在下方抓取窗口里登录'}</span></div>
+      <div class="hint" style="margin:-6px 0 10px 120px">账号密码<b>填完离开输入框就会自动保存</b>，点「保存账号」也可以；不必等到页面底部点「保存设置」。已保存的密码会<b>回填在输入框里</b>，点右侧小眼睛可切换显示/隐藏。</div>
+      <div class="hint" style="margin:-4px 0 10px 120px">填了账号就<b>以登录为前提抓取</b>：登录失败会直接报错，不会退回匿名抓取（否则会拿到一份看起来正常、实际缺标签的数据）。登录后站点会多返回一部分未登录看不到的标签、人物、原作。账号密码只存本机 <code>data/library.json</code>，不上传。<br>不想填账号也行：点下面的<b>「打开抓取窗口」</b>在窗口里登录禁漫，那条路的登录态同样生效（不依赖 Python），测试登录会直接认它。</div>
+      <div class="detail-sep" style="margin:6px 0 14px"></div>
       <label class="opt-row"><input type="checkbox" id="setBrowserFetch" ${s.browserFetch !== false ? 'checked' : ''}>站点被 Cloudflare 拦住时，自动用软件内抓取窗口</label>
       <div class="hint" style="margin:0 0 10px">软件直连拿不到「Just a moment」这类验证页时，会自动用下面这个抓取窗口打开页面。窗口里点一下验证即可，Cookie 会留在本机，之后批量抓取全程复用。<b>不用退出浏览器，也不用任何命令行参数。</b></div>
       <div class="form-row" style="margin:-4px 0 8px"><label>&nbsp;</label>
@@ -3007,11 +3451,11 @@ function viewSettings() {
     <div class="form-row"><label>抓取范围</label><select id="batchScope">
       <option value="pending">待抓取作品（跳过已抓取与失败库）</option>
       <option value="failed">抓取失败库里的作品（重抓）</option>
+      <option value="all">全部作品（重抓全库，含已抓取过、合集成员）</option>
     </select></div>
-    <div class="hint" style="margin:-4px 0 10px 120px">失败库里混有<b>软件错误导致的误标</b>（如站点地址失效时整批被判失败）。选「抓取失败库里的作品」可只重抓这一批：成功后自动移出失败栏，仍失败的会更新原因并留在失败栏。待抓取 <b id="batchPending">—</b> 部 · 失败库可重抓 <b id="batchFailedPending">—</b> 部 · 已手动打标签跳过 <b id="batchManual">—</b> 部。</div>
+    <div class="hint" style="margin:-4px 0 10px 120px">失败库里混有<b>软件错误导致的误标</b>（如站点地址失效时整批被判失败）。选「抓取失败库里的作品」可只重抓这一批：成功后自动移出失败栏，仍失败的会更新原因并留在失败栏。<br>选「全部作品」会重抓<b>所有有禁漫号的作品</b>，用来修「以前抓少了标签/作者」的情况：<b>合集里的成员各自单独抓</b>（合集只是合并显示，不会解散、不会改文件夹），抓到的标签若在<b>无效标签库</b>里会被当场删掉；这次没抓到的作品<b>保留原有数据、不会进失败库</b>。<br>待抓取 <b id="batchPending">—</b> 部 · 失败库可重抓 <b id="batchFailedPending">—</b> 部 · 全库可重抓 <b id="batchAll">—</b> 部 · 已手动打标签跳过 <b id="batchManual">—</b> 部。</div>
+    <label class="opt-row" style="margin:0 0 8px 120px"><input type="checkbox" id="batchIncludeManual" ${state.batchIncludeManual ? 'checked' : ''}>重抓全库时，连我手动标注过的作品也一起覆写（默认跳过以保护你的标注）</label>
     <div class="form-row"><label>&nbsp;</label><button class="btn primary small" id="batchFetchBtn">开始批量抓取</button><button class="btn small danger" id="batchCancelBtn" hidden>取消抓取</button><button class="btn small" id="failedListBtn">打开失败名单</button><button class="btn small" id="failedOpenBtn">打开名单位置</button></div>
-    <label class="opt-row" style="margin-top:10px"><input type="checkbox" id="setAutoBundle" ${s.autoBundle !== false ? 'checked' : ''}>抓取到作品后，自动把同系列 / 同一部作品的多版本编成合集</label>
-    <div class="hint" style="margin:0 0 10px 120px">判定：标题去掉结尾的「第 N 話 / 数字卷数 / 上中下卷」后同名，或标题完全相同（同一部作品的改号、不同汉化版）。只建<b>虚拟合集</b>，不移动、不复制任何文件，不想要可在合集页点「解散」。单部抓取与批量抓取都适用。</div>
     <div class="hint" id="batchStatus" style="margin:0"></div>
   </div>
   <div class="detail-sep"></div>
@@ -3031,7 +3475,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}${f.exists ? '' : ' <span class="missing-tag">书库缺失</span>'}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))} · ${f.count} 部${f.exists ? '' : ' · 点顶栏「刷新」可移除'}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">IceDay v0.33 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">IceDay v0.34 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -3273,11 +3717,12 @@ function visibleGroup() {
 }
 function maybeProgress(page, force = false) {
   const now = performance.now();
-  if (!force && lastProgressPage !== -1 && now - progressAt < 400) return;
+  if (!force && lastProgressPage !== -1 && now - progressAt < 400) return Promise.resolve();
   progressAt = now;
-  if (lastProgressPage === page) return;
+  if (lastProgressPage === page) return Promise.resolve();
   lastProgressPage = page;
-  api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page } }).catch(() => {});
+  // 返回 Promise：阅读退出后要等这一页落盘，再刷新详情，避免读到旧进度。
+  return api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page } }).catch(() => {});
 }
 /* ---- 阅读进度条：拖动 / 点击翻页，拖动时实时换页但不逐页落盘 ---- */
 const seekDrag = { on: false, group: -1 };
@@ -3380,7 +3825,7 @@ function bindSeek() {
   });
 }
 // 拖动过程中不逐页写进度，松手由 end 里的 show() 落盘一次。
-function flushProgress() { if (reader && !seekDrag.on) maybeProgress(reader.index, true); }
+function flushProgress() { return (reader && !seekDrag.on) ? maybeProgress(reader.index, true) : Promise.resolve(); }
 /** 底部提示里标明进度条方向，避免从右到左阅读时误以为往右拖才是前进。 */
 function seekDirHint() { return seekRtl() ? ' · 进度条向左拖前进' : ''; }
 /** 每次重建阅读舞台（含切换阅读习惯 / 开关书页模式）都同步进度条方向并立即重画。 */
@@ -3952,7 +4397,7 @@ function closeReader() {
   const recJust = state.recReading;
   const recInfo = recJust ? { comicId: recJust.comicId, title: reader.comic?.title || '', page: reader.index || 0 } : null;
   seekDrag.on = false; seekDrag.group = -1; // 万一拖动中退出，仍要正常落盘
-  flushProgress();
+  const progressSaved = flushProgress();
   api('/api/flush', { method: 'POST', body: {} }).catch(() => {}); // 关闭时立即落盘节流中的进度
   stopAutoRead(); cancelScrollAnim(); stopKeyHold(); closeMenus();
   readerFull = false; clearTimeout(fullBarTimer);
@@ -3967,6 +4412,7 @@ function closeReader() {
     showRecDetail(recJust.comicId);
   }
   // 从比对预览进来的，退出阅读器后自动回到原来的比对弹窗并恢复预览，方便继续判断这两份。
+  const dupJust = !!dupReturnId;
   if (dupReturnId) {
     const back = dupReturnId; dupReturnId = null;
     const pv = dupReturnPreview; dupReturnPreview = null;
@@ -3978,6 +4424,11 @@ function closeReader() {
   }
   seqMode = null; // 退出阅读器即结束顺序播放
   hideSeqTip();
+  // 从详情进入的阅读：等进度落盘后静默刷新底层详情，进度/时间立刻可见。
+  // 推荐阅读（showRecDetail 会整页 render）和比对返回各有自己的刷新路径，这里跳过。
+  if (!recJust && !dupJust && state.view === 'detail' && state.comicId) {
+    progressSaved.then(() => refreshDetail());
+  }
 }
 
 /* ---------------- 合集：顺序播放 ---------------- */
@@ -4058,6 +4509,18 @@ function onAnyUserAction(e) {
   else stopAutoRead(msg);
 }
 ['mousedown', 'touchstart', 'wheel', 'contextmenu', 'keydown'].forEach(t => document.addEventListener(t, onAnyUserAction, true));
+// 回到窗口/标签页时静默刷新详情：外部改动或阅读产生的进度、收藏等能即时显示。
+// 节流避免频繁切换造成重复请求；refreshDetail 内部还会判断编辑态/弹窗/阅读器。
+let lastFocusRefresh = 0;
+function refreshDetailOnFocus() {
+  if (state.view !== 'detail' || !state.comicId) return;
+  const now = Date.now();
+  if (now - lastFocusRefresh < 1500) return;
+  lastFocusRefresh = now;
+  refreshDetail();
+}
+window.addEventListener('focus', refreshDetailOnFocus);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshDetailOnFocus(); });
 // 「返回刚才阅读」是一次性提示：无视它、翻页或继续任何操作（点击别处 / 按键 / 滚轮）都撤销
 ['pointerdown', 'keydown', 'wheel'].forEach(t => document.addEventListener(t, e => {
   if (!state.recReturn) return;
@@ -4071,11 +4534,23 @@ document.addEventListener('wheel', e => {
 }, { passive: false, capture: true });
 document.addEventListener('click', async e => {
   const t = e.target;
+  // 点按钮/标签时清掉可能残留的文字选区，避免按钮文字留下灰底“被选中”的样子
+  if (t.closest('button,.btn,.chip,.tag-chip,.nav-item,.page-btn,.detail-edit-title,.path-btn,.br-btn,[role="button"]')) {
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed) sel.removeAllRanges();
+  }
   if (suppressClick) { suppressClick = false; return; }
   if (t.closest('.reader-menu') && !t.closest('button')) return;
-  const btn = t.closest('button,[data-read],[data-recread],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-deltag],[data-bundledel],[data-bundleedit],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readerpreset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage],[data-dupcompare],[data-duprestore],[data-failedrestore],[data-basepreset],[data-bundlepart],[data-bundlegoto],[data-bmove],[data-bremove],[data-badd],[data-igndel],[data-coverrotate],[data-covermirror]');
+  const btn = t.closest('button,[data-read],[data-recread],[data-sel],[data-tag],[data-dir],[data-sort],[data-del],[data-detail],[data-searchtag],[data-deltag],[data-bundledel],[data-bundleedit],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readerpreset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage],[data-dupcompare],[data-duprestore],[data-failedrestore],[data-basepreset],[data-bundlepart],[data-bundlegoto],[data-bmove],[data-bremove],[data-badd],[data-igndel],[data-coverrotate],[data-covermirror],[data-picktag]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
+  if (btn.id === 'detailEditToggle') return toggleDetailEdit();
+  if (btn.id === 'detailEditSave') return saveDetailEdit();
+  if (btn.id === 'detailPickAll') return togglePickAll();
+  if (btn.id === 'detailPickDelete') return deletePickedTags();
+  if (d.picktag) return toggleDetailPick(d.pickfield, d.picktag);
+  if (btn.id === 'detailEditCancel') return cancelDetailEdit();
+  if (btn.id === 'coverWidthReset') return setDetailCoverWidth(0);
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
   if (btn.dataset.view) return go(btn.dataset.view);
   if (d.expand) { state.expanded[d.expand] = !state.expanded[d.expand]; return renderNav(); }
@@ -4110,6 +4585,9 @@ document.addEventListener('click', async e => {
   if (btn.id === 'recReturnNo') return clearRecReturn();
   if (btn.id === 'failedRetryAll') return retryFailedItems();
   if (btn.id === 'failedRestoreAll') return restoreFailedItems((state.failed?.items || []).map(c => c.id));
+  if (btn.id === 'failedSelect') return enterSelectMode('failed');
+  if (btn.id === 'failedRestoreSel') return restoreFailedItems([...state.selected]);
+  if (btn.id === 'failedRetrySel') return retryFailedItems([...state.selected]);
   if (btn.id === 'failedListBtn') return openFailedList();
   if (btn.id === 'failedOpenBtn') return openFailedLocation();
   if (d.recread) { markRecNav(d.recread); return openRecommended(d.recread); }
@@ -4227,17 +4705,6 @@ document.addEventListener('click', async e => {
   }
   if (d.chapter !== undefined) return openReader(state.detail.id, Number(d.chapter)).catch(x => toast(x.message));
   if (d.fav) return toggleFavorite(d.fav, e);
-  if (d.star) {
-    // 只点星星不算发表评分：先留在本地草稿里，发表书评时才真正写入，退出未发表则丢弃。
-    state.pendingRating = Number(d.star);
-    const box = $('#stars');
-    if (box) {
-      box.querySelectorAll('.star').forEach(s => s.classList.toggle('on', Number(s.dataset.star) <= state.pendingRating));
-      const hint = box.querySelector('.rating-hint');
-      if (hint) hint.textContent = state.pendingRating + '.0 分（未发表，发表书评后生效）';
-    }
-    return;
-  }
   if (d.delreview) { await api(`/api/comics/${state.detail.id}/review/${d.delreview}`, { method: 'DELETE' }); return render(); }
   // 合集标签编辑：同步到合集内每一部分册（有旧值的改/删，没有的补上）。
   if (d.bundledel || d.bundleedit) {
@@ -4283,13 +4750,13 @@ document.addEventListener('click', async e => {
     toast(`已移除 ${r.removed} 部记录`); await bootstrap(); return render();
   }
   if (d.addfield) {
-    const kind = d.addfield, labels = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作', title: '作品名', code: '禁漫号' };
-    // 四类标签用带「相关推荐」的专用弹窗；作品名 / 禁漫号是单值字段，仍走普通输入（修改而非追加）。
+    const kind = d.addfield, labels = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作', code: '禁漫号' };
+    // 四类标签用带「相关推荐」的专用弹窗；作品名已并入编辑模式，这里只剩禁漫号是单值字段。
     if (['tags', 'authors', 'characters', 'works'].includes(kind)) return openAddTagModal(kind);
     const single = true;
     const curVal = state.detail?.[kind] || '';
     return promptModal('修改' + labels[kind], labels[kind], curVal, async v => {
-      if (kind === 'title' || kind === 'code') await api(`/api/comics/${state.detail.id}/meta`, { method: 'POST', body: { [kind]: v } });
+      if (kind === 'code') await api(`/api/comics/${state.detail.id}/meta`, { method: 'POST', body: { code: v } });
       else {
         const cur = state.detail[kind] || [];
         await api(`/api/comics/${state.detail.id}/meta`, { method: 'POST', body: { [kind]: [...cur, v] } });
@@ -4336,19 +4803,32 @@ document.addEventListener('click', async e => {
   if (btn.id === 'addBtn') return openAddMenu();
   if (btn.id === 'avatarBtn') return go('profile');
   if (btn.id === 'refreshBtn') {
+    // 详情页的刷新只作用于当前作品；其他界面才走整库重扫。
+    if (state.view === 'detail') return refreshDetail({ manual: true });
     if (btn.disabled) return;
     const label = btn.querySelector('span'), oldText = label?.textContent;
     btn.disabled = true;
     if (label) label.textContent = '刷新中…';
     try {
       state.randomRefresh = true;
-      const r = await api('/api/library/refresh', { method: 'POST', body: {} });
-      await bootstrap();
+      const r = await withBusy(api('/api/library/refresh', { method: 'POST', body: {} }), '正在扫描书库…');
+      await withBusy(bootstrap(), '正在整理书库…');
       const notes = [];
+      if (r.archives) {
+        const a = r.archives;
+        const bits = [];
+        if (a.ok) bits.push(`解压入库 ${a.ok}`);
+        if (a.failed) bits.push(`抓取失败 ${a.failed}（已解压，已入失败库，重抓成功会自动改名）`);
+        if (a.duplicate) bits.push(`已有跳过 ${a.duplicate}`);
+        if (a.nocode) bits.push(`无编号跳过 ${a.nocode}`);
+        if (a.error) bits.push(`解压失败 ${a.error}`);
+        notes.push(`压缩包 ${bits.join('、') || `${a.total} 个未处理`}`);
+      }
       if (r.added) notes.push(`新增 ${r.added} 部`);
       if (r.updated) notes.push(`更新 ${r.updated} 部`);
       if (r.restored) notes.push(`恢复 ${r.restored} 部`);
       if (r.lost) notes.push(`失联 ${r.lost} 部（已隐藏，可在设置页清理）`);
+      if (r.cached) notes.push(`略过未变化 ${r.cached} 部`);
       if (r.errors?.length) {
         notes.push(`${r.errors.length} 个书库扫描失败`);
         console.warn('书库刷新错误', r.errors);
@@ -4366,16 +4846,16 @@ document.addEventListener('click', async e => {
     }
   }
   if (btn.id === 'sortBtn') return openSortMenu();
-  if (btn.id === 'reroll') { state.randomPoolIds = (await api('/api/comics?sort=random')).items.filter(c => !c.lost).slice(0, 12).map(c => c.id); return render(); }
+  if (btn.id === 'reroll') { state.randomPoolIds = (await api('/api/comics?sort=random')).items.filter(c => !c.lost).slice(0, homeRandomCount()).map(c => c.id); return render(); }
   // 相似推荐「换一批」：推进批号重抽权重，重新渲染详情（同一个作品复用候选池，不重新请求）。
   if (btn.id === 'recReroll') { rerollRec(); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
   if (btn.id === 'toggleTags') { state.showAllTags = !state.showAllTags; return render(); }
   if (btn.id === 'submitReview') {
     const text = $('#reviewText').value.trim(); if (!text) return toast('请先写点什么');
-    await api(`/api/comics/${state.detail.id}/review`, { method: 'POST', body: { text, score: state.pendingRating || 0 } });
-    state.reviewDraft = '';
-    state.pendingRating = 0;
+    await api(`/api/comics/${state.detail.id}/review`, { method: 'POST', body: { text } });
+    // 发表成功后连 DOM 一起清，否则 render() 会把已发表的文字重新收成草稿。
+    discardDetailDraft();
     return render();
   }
   if (btn.id === 'fetchMeta') return fetchMeta();
@@ -4389,15 +4869,34 @@ document.addEventListener('click', async e => {
   if (btn.id === 'saveSettings') {
     const proxyVal = $('#setProxy')?.value.trim() || '';
     const browserFetch = $('#setBrowserFetch') ? $('#setBrowserFetch').checked : true;
-    const autoBundle = $('#setAutoBundle') ? $('#setAutoBundle').checked : true;
     const historyLimit = clampHistoryLimit($('#setHistoryLimit')?.value);
-    await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim(), proxy: proxyVal, perRow: Number($('#setPerRow').value), browserFetch, autoBundle, historyLimit } });
+    const jmUser = $('#setJmUser') ? $('#setJmUser').value.trim() : '';
+    const jmPass = $('#setJmPass') ? $('#setJmPass').value : '';
+    await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim(), proxy: proxyVal, perRow: Number($('#setPerRow').value), browserFetch, historyLimit, jmUser, jmPass } });
     // 代理改动立即生效，不必重启客户端。
     try { await api('/api/proxy/apply', { method: 'POST', body: { proxy: proxyVal } }); } catch (_) {}
     await bootstrap(true); return toast('设置已保存，网络代理已同步');
   }
   if (btn.id === 'proxyApplyBtn') return applyProxySetting();
   if (btn.id === 'proxyTestBtn') return testProxy();
+  if (btn.id === 'jmTestBtn') return jmTestLogin();
+  if (btn.id === 'jmSaveBtn') return saveJmAccount();
+  if (btn.id === 'jmPassEye') {
+    const p = $('#setJmPass'); if (!p) return;
+    const show = p.type === 'password';           // 当前是掩码 → 点一下变明文
+    p.type = show ? 'text' : 'password';
+    btn.innerHTML = show ? EYE_OFF_ICON : EYE_ON_ICON;
+    btn.title = show ? '隐藏密码' : '显示密码';
+    try { p.focus(); p.setSelectionRange(p.value.length, p.value.length); } catch (_) {}
+    return;
+  }
+  if (btn.id === 'jmClearBtn') {
+    const ok = await askConfirm('清除禁漫账号', '将清除本机保存的禁漫账号与密码，之后抓取会以未登录状态进行。', '确认清除');
+    if (!ok) return;
+    try { await api('/api/settings', { method: 'POST', body: { clearJmPass: true, jmUser: '' } }); await bootstrap(true); render(); toast('已清除禁漫账号'); }
+    catch (e) { toast(e.message); }
+    return;
+  }
   if (btn.id === 'browserOpenBtn') return openBrowserWindow();
   if (btn.id === 'browserCheckBtn') return refreshBrowserStatus(false);
   if (btn.id === 'browserCloseBtn') return closeBrowserWindow();
@@ -4561,9 +5060,13 @@ async function fetchMeta() {
     const r = await api('/api/comics/' + encodeURIComponent(c.id) + '/fetch-metadata', { method: 'POST', body: {} });
     state.detail = r;
     await render();
-    // 自动成集比「已更新」更值得说，优先报它。
-    toast(r.bundleNote ? (r.codeNote ? `${r.bundleNote}；${r.codeNote}` : r.bundleNote)
-      : (r.codeNote || '已从禁漫天堂更新元数据'));
+    // 一次抓取可能同时改名、站点改号：把有的提示都拼上，别漏掉改名结果。
+    const notes = [r.renameNote, r.codeNote, r.authNote].filter(Boolean);
+    // 抓回来的字段是空的：不是「成功了但没内容」，要明确说明原因，别让用户以为标签被吞了。
+    const thin = !(r.tags || []).length && !(r.authors || []).length;
+    if (thin) notes.push('这次没抓到标签和作者：可能未登录（登录后才可见部分标签），或这部页面本身没填');
+    else if (!state.boot?.settings?.jmPassSet) notes.push('提示：未配置禁漫账号，少数标签只有登录后才显示');
+    toast(notes.length ? notes.join('；') : '已从禁漫天堂更新元数据');
   } catch (e) {
     toast(e.message);
   } finally {
@@ -4597,6 +5100,107 @@ async function testProxy() {
     const r = await api('/api/proxy/test', { method: 'POST', body: { url: 'https://www.baidu.com', timeout: 12000 } });
     if (out) out.textContent = r.ok ? `连通正常（HTTP ${r.status}，${r.elapsed}ms）` : `连接失败：${r.error}（${r.elapsed}ms）`;
   } catch (e) { if (out) out.textContent = e.message; }
+}
+
+/**
+ * 回填禁漫账号密码：密码只存本机（data/library.json），设置页直接显示在输入框里，
+ * 需要遮挡时用右侧小眼睛切换掩码。只回填空输入框，不覆盖用户已经输入的内容。
+ */
+async function fillJmAccount() {
+  const u = $('#setJmUser'), p = $('#setJmPass');
+  if (!u && !p) return;
+  let acc = null;
+  try { acc = await api('/api/jm/account'); } catch (_) { return; }
+  if (!acc) return;
+  if (u && !u.value) u.value = acc.user || '';
+  if (p && !p.value) p.value = acc.pass || '';
+}
+
+/**
+ * 保存禁漫账号：填完就存。
+ * 账号密码以前只在页面底部「保存设置」时才落盘，用户点「测试登录」测完就以为存过了，
+ * 下次进来输入框空的、以为软件没记住——所以单独走这里，并在输入框失焦时自动调用。
+ */
+async function saveJmAccount(opts = {}) {
+  const userEl = $('#setJmUser'), passEl = $('#setJmPass'), out = $('#jmResult');
+  if (!userEl && !passEl) return false;
+  const user = userEl ? userEl.value.trim() : '';
+  const pass = passEl ? passEl.value : '';
+  // 什么都没填：如果本来就没存过账号，那没什么可写；
+  // 如果存过账号而用户把输入框清空了，那就是「要清掉」，得照清。
+  const savedUser = String(state.boot?.settings?.jmUser || '');
+  if (!user && !pass && !savedUser && !opts.force) return false;
+  if (pass && !user) { if (out && !opts.keepHint) out.textContent = '请先填账号，再保存密码'; return false; }
+  const body = { jmUser: user };
+  if (pass) body.jmPass = pass;       // 密码框留空=保留原来那份，不覆盖
+  if (!user) body.clearJmPass = true; // 把账号清空等于清除账号，别留下对不上号的旧密码
+  try {
+    const r = await api('/api/settings', { method: 'POST', body });
+    // 不回整页 bootstrap：那会把设置页其他还没保存的输入（代理、站点地址…）一起刷掉。
+    // 只把服务端确认过的状态合回本地，然后就地更新这几个控件。
+    if (r && r.settings) {
+      if (!state.boot.settings) state.boot.settings = {};
+      Object.assign(state.boot.settings, r.settings);
+    }
+    const saved = !!(state.boot?.settings?.jmUser && state.boot.settings.jmPassSet);
+    if (passEl) {
+      // 不要清空密码框：清空会让人以为「密码没存上」。保留刚才输入的内容，想改直接改；
+      // 留空提交仍然表示「沿用已存的那份」，不会把密码覆盖成空。
+      passEl.placeholder = saved ? '已保存' : '未设置';
+    }
+    const clearBtn = $('#jmClearBtn'); if (clearBtn) clearBtn.disabled = !saved;
+    if (out && !opts.keepHint) {
+      out.textContent = !user ? '账号已清空'
+        : saved ? `已保存账号 ${user}（密码已存本机）` : '账号已保存，还缺密码';
+    }
+    if (!opts.silent) toast(!user ? '已清除禁漫账号' : (saved ? '禁漫账号已保存' : '账号已保存，请再填密码'));
+    return true;
+  } catch (e) {
+    if (out && !opts.keepHint) out.textContent = '保存失败：' + e.message;
+    if (!opts.silent) toast(e.message);
+    return false;
+  }
+}
+
+/** 禁漫登录测试：先认「抓取窗口」里的登录态（不依赖 Python），再用账号走 jmcomic 校验。 */
+async function jmTestLogin() {
+  const out = $('#jmResult');
+  const btn = $('#jmTestBtn');
+  const user = $('#setJmUser') ? $('#setJmUser').value.trim() : '';
+  const pass = $('#setJmPass') ? $('#setJmPass').value : '';
+  if (out) out.textContent = '正在检查登录态…';
+  // 两条通道串起来最长要几十秒（浏览器读页面 + Python 首次启动）：按钮要锁住、界面要报秒数，
+  // 否则「正在检查登录态…」一动不动，看起来就是卡死。
+  if (btn) { btn.dataset.label = btn.textContent; btn.textContent = '检查中…'; btn.disabled = true; }
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    if (out) out.textContent = `正在检查登录态…（已等 ${Math.round((Date.now() - t0) / 1000)} 秒，最长 40 秒）`;
+  }, 1000);
+  const ctrl = new AbortController();
+  const guard = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 45000);
+  const body = { jmUser: user };
+  if (pass) body.jmPass = pass; // 留空=用已保存的密码，不覆盖
+  try {
+    const r = await api('/api/jm/login-test', { method: 'POST', body, signal: ctrl.signal });
+    // 账号能登上去就顺手存下，不用再点一次保存：测试成功=这套凭据可用。
+    if (r.ok && r.via !== 'browser') await saveJmAccount({ silent: true, keepHint: true });
+    if (out) {
+      out.textContent = r.ok
+        ? (r.via === 'browser'
+          ? `登录态可用：${r.note || '已在「抓取窗口」里登录禁漫'}，抓取会带这个登录态`
+          : `登录成功${r.user ? '（账号 ' + r.user + '）' : ''}，账号已保存，之后抓取将带登录态`)
+        : `登录失败：${r.loginError || '未知原因'}${r.browserNote ? `（抓取窗口：${r.browserNote}）` : ''}`;
+    }
+    toast(r.ok ? (r.via === 'browser' ? '浏览器登录态可用' : '禁漫登录成功，账号已保存') : '禁漫登录失败');
+  } catch (e) {
+    const aborted = e && (e.name === 'AbortError' || /abort/i.test(e.message || ''));
+    if (out) out.textContent = aborted
+      ? '登录态检查超时（45 秒）：站点没响应，或「抓取窗口」停在验证页。先在窗口里过一次验证，再点一次「测试登录」。'
+      : '登录失败：' + e.message;
+  } finally {
+    clearInterval(tick); clearTimeout(guard);
+    if (btn) { btn.textContent = btn.dataset.label || '测试登录'; delete btn.dataset.label; btn.disabled = false; }
+  }
 }
 
 /* ---------------- 设置页：软件内抓取窗口 ---------------- */
@@ -4664,12 +5268,13 @@ function batchRecentHtml(list) {
     `<div class="batch-item ${x.ok ? 'ok' : 'bad'}"><b>${esc(x.title || x.code || '')}</b><span>${x.ok ? '✓ 成功' : '✗ 失败'}</span><span>${x.ms ?? 0} ms</span><em>${esc(String(x.detail || '').slice(0, 160))}</em></div>`).join('')}</div>`;
 }
 function paintBatchStatus(s) {
-  const p = $('#batchPending'), fp = $('#batchFailedPending'), mp = $('#batchManual'), el = $('#batchStatus'), btn = $('#batchFetchBtn'), cancelBtn = $('#batchCancelBtn');
+  const p = $('#batchPending'), fp = $('#batchFailedPending'), mp = $('#batchManual'), ap = $('#batchAll'), el = $('#batchStatus'), btn = $('#batchFetchBtn'), cancelBtn = $('#batchCancelBtn');
   batchRunning = !!s.running;
   batchProgress = s.running ? `${s.done}/${s.total} 部（成功 ${s.updated}，失败 ${s.failed}）` : '';
   if (p) p.textContent = s.pending;
   if (mp) mp.textContent = Number.isFinite(s.manualSkipped) ? s.manualSkipped : mp.textContent;
   if (fp) fp.textContent = Number.isFinite(s.failedPending) ? s.failedPending : (state.boot?.stats?.failedCount ?? 0);
+  if (ap) ap.textContent = Number.isFinite(s.allPending) ? s.allPending : ap.textContent;
   if (el) {
     const live = s.running ? `<div class="batch-live">
       <div class="batch-line">正在抓取：<b>${esc(s.current || '准备中…')}</b></div>
@@ -4680,11 +5285,20 @@ function paintBatchStatus(s) {
         : s.aborted
           ? `已中止：${esc(s.aborted)}${s.markedFailed ? `本次 ${s.markedFailed} 部失败作品已归入「抓取失败库」（文件仍在原书库）。` : ''}`
           : (s.done
-            ? `上次完成：共 ${s.total} 部，成功 ${s.updated}，失败 ${s.failed}${s.markedFailed ? `（${s.markedFailed} 部已归入「抓取失败库」，文件仍在原书库）` : ''}；待抓取 ${s.pending} 部${s.failed && s.errors?.length ? '；失败：' + s.errors.map(x => x.title || x.code).join('、') : ''}`
+            ? (s.scope === 'all'
+              ? `上次重抓全库：共 ${s.total} 部，成功 ${s.updated}，本次没抓到 ${s.failed} 部（<b>保留原有数据，没有进失败库</b>）`
+                + `${s.ignoredStripped ? `；顺手删掉无效标签 <b>${s.ignoredStripped}</b> 条` : ''}`
+                + `；待抓取 ${s.pending} 部${s.failed && s.errors?.length ? '；没抓到的：' + s.errors.map(x => x.title || x.code).join('、') : ''}`
+              : `上次完成：共 ${s.total} 部，成功 ${s.updated}，失败 ${s.failed}${s.markedFailed ? `（${s.markedFailed} 部已归入「抓取失败库」，文件仍在原书库）` : ''}${s.ignoredStripped ? `；顺手删掉无效标签 ${s.ignoredStripped} 条` : ''}；待抓取 ${s.pending} 部${s.failed && s.errors?.length ? '；失败：' + s.errors.map(x => x.title || x.code).join('、') : ''}`)
             : `待抓取 ${s.pending} 部`));
   }
-  const toFailed = $('#batchScope')?.value === 'failed';
-  if (btn) { btn.disabled = !!s.running; btn.textContent = s.running ? '抓取中…' : (toFailed ? '重抓失败库作品' : '开始批量抓取'); }
+  const scopeNow = $('#batchScope')?.value || 'pending';
+  if (btn) {
+    btn.disabled = !!s.running;
+    btn.textContent = s.running ? '抓取中…'
+      : scopeNow === 'failed' ? '重抓失败库作品'
+        : scopeNow === 'all' ? '重抓全部作品' : '开始批量抓取';
+  }
   if (cancelBtn) cancelBtn.hidden = !s.running;
   // 失败数在抓取过程中会变；徽标读的是启动时的 boot 快照，随进度实时同步，避免「页面 126 / 左栏 45」。
   if (state.boot?.stats && Number.isFinite(s.failedCount) && state.boot.stats.failedCount !== s.failedCount) {
@@ -4717,11 +5331,30 @@ async function pollBatchFetch() {
 }
 async function startBatchFetch() {
   try {
-    const scope = $('#batchScope')?.value === 'failed' ? 'failed' : 'pending';
-    const r = await api('/api/metadata/batch-fetch', { method: 'POST', body: { scope } });
-    toast(r.started ? `开始抓取 ${r.total} 部${scope === 'failed' ? '（失败库重抓，成功即移出失败栏）' : ''}` : r.message);
+    const picked = $('#batchScope')?.value || 'pending';
+    const scope = picked === 'failed' || picked === 'all' ? picked : 'pending';
+    if (scope === 'all') {
+      // 重抓全库耗时较长、且会用站点数据覆盖现有标签，先说清楚再开跑。
+      const nAll = ($('#batchAll')?.textContent || '').trim();
+      const manual = ($('#batchManual')?.textContent || '').trim();
+      const extra = state.batchIncludeManual ? '' : `其中你自己标注过的 <b>${manual || '若干'}</b> 部默认跳过（勾选上面的选项可以一起覆写）。`;
+      const yes = await askConfirm('重抓全部作品',
+        `<div style="font-size:13px;color:#666;line-height:1.9">将按禁漫号重抓全库 <b>${nAll || '全部'}</b> 部作品的标签、作者、人物、原作与简介，用来补齐「以前抓少了」的字段。<br>`
+        + `· <b>合集里的成员各自单独抓</b>，合集只是合并显示：不会解散、不会改文件夹、成员仍在合集里；<br>`
+        + `· 抓回来的标签若在<b>无效标签库</b>里，会被当场删掉，以后也不会再写回；<br>`
+        + `· 这次没抓到的作品<b>保留原有数据，不会进失败库</b>；<br>`
+        + `· 已抓取过的也会重新抓，作品多的库会比较久，可随时点「取消抓取」。${extra ? '<br>' + extra : ''}</div>`,
+        '开始重抓');
+      if (!yes) return;
+    }
+    const body = { scope };
+    if (scope === 'all') body.includeManual = !!state.batchIncludeManual;
+    const r = await api('/api/metadata/batch-fetch', { method: 'POST', body });
+    toast(r.started
+      ? `开始抓取 ${r.total} 部${scope === 'failed' ? '（失败库重抓，成功即移出失败栏）' : scope === 'all' ? '（重抓全库，合集成员逐个抓）' : ''}`
+      : r.message);
     if (r.started) {
-      paintBatchStatus({ running: true, total: r.total, done: 0, updated: 0, failed: 0, pending: r.total, errors: [], current: '', recent: [], speed: 0, etaSec: 0 });
+      paintBatchStatus({ running: true, total: r.total, done: 0, updated: 0, failed: 0, pending: r.total, errors: [], current: '', recent: [], speed: 0, etaSec: 0, scope });
       stopBatchPoll();
       batchPollTimer = setInterval(pollBatchFetch, 500);
     } else refreshBatchStatus();
@@ -4739,11 +5372,20 @@ async function refreshDupStatus() {
   if (lc) lc.textContent = state.boot?.stats?.lost ?? 0;
 }
 document.addEventListener('change', async e => {
-  if (e.target.id === 'batchScope') {
-    const f = e.target.value === 'failed';
-    const b = $('#batchFetchBtn'); if (b && !b.disabled) b.textContent = f ? '重抓失败库作品' : '开始批量抓取';
+  // 禁漫账号：离开输入框就落盘，不依赖页面底部的「保存设置」（以前漏点就白填了，重启还是一片空白）。
+  if (e.target.id === 'setJmUser' || e.target.id === 'setJmPass') {
+    saveJmAccount({ silent: true }).catch(() => {});
     return;
   }
+  if (e.target.id === 'batchScope') {
+    const v = e.target.value;
+    const b = $('#batchFetchBtn');
+    if (b && !b.disabled) {
+      b.textContent = v === 'failed' ? '重抓失败库作品' : v === 'all' ? '重抓全部作品' : '开始批量抓取';
+    }
+    return;
+  }
+  if (e.target.id === 'batchIncludeManual') { state.batchIncludeManual = e.target.checked; return; }
   if (e.target.id === 'moveTargetSel') { state.moveTarget = e.target.value; return; }
   if (e.target.id === 'setReaderBgOn') {
     state.boot.settings.readerBgEnabled = e.target.checked; state.boot.settings.readerThemeId = '';
@@ -4877,8 +5519,8 @@ function collectExitReasons() {
   const out = [];
   const box = $('#reviewText');
   const draft = (box ? box.value : (state.reviewDraft || '')).trim();
-  if (state.view === 'detail' && (draft || state.pendingRating)) {
-    out.push({ key: 'review', text: draft ? '有尚未发表的书评' : '有尚未发表的评分', detail: '退出会丢失当前编辑的内容。' });
+  if (state.view === 'detail' && draft) {
+    out.push({ key: 'review', text: '有尚未发表的书评', detail: '退出会丢失当前编辑的内容。' });
   }
   const r = $('#reader');
   if (reader && r && !r.hidden) {
