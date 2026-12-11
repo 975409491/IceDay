@@ -150,8 +150,34 @@ function collectPages(dir) {
   return { pages, chapters };
 }
 
-/** One level of sub folders under root; folders containing images count as a comic. */
-function scanRoot(root) {
+/**
+ * 作品目录的轻量签名：目录自身的 mtime + 章节子目录名与 mtime。
+ * 只 stat 一层，不读任何图片文件名，比 collectPages（逐页 readdir + 自然排序）便宜几个数量级。
+ * 图片新增/删除会更新所在目录的 mtime，所以签名变化即可判定「这个作品需要重扫」。
+ */
+function folderStamp(dir) {
+  let st;
+  try { st = fs.statSync(dir); } catch (_) { return ''; }
+  let out = String(st.mtimeMs);
+  try {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isDirectory() || e.name.startsWith('.')) continue;
+      let sub;
+      try { sub = fs.statSync(path.join(dir, e.name)); } catch (_) { continue; }
+      out += '|' + e.name + ':' + sub.mtimeMs;
+    }
+  } catch (_) {}
+  return out;
+}
+
+/** 目录签名索引：{ 路径小写: 签名 }，刷新时据此跳过未变化的作品。 */
+function loadScanIndex(store) { return store.data.scanIndex || (store.data.scanIndex = {}); }
+
+/**
+ * One level of sub folders under root; folders containing images count as a comic.
+ * opts.scanIndex：传入后，签名未变且已有记录的目录直接复用上次的页数据，跳过 collectPages。
+ */
+function scanRoot(root, opts = {}) {
   const abs = normalizePath(root);
   const errors = [];
   const entries = [];
@@ -170,13 +196,32 @@ function scanRoot(root) {
       .map(e => e.name).sort(naturalCompare);
   } catch (e) { return { entries, errors: [e.message] }; }
 
+  const scanIndex = opts.scanIndex || null;
+  const known = opts.known || null; // Map<pathLower, comic>：已有记录，供命中缓存时复用派生字段
+  const freshIndex = {};
   for (const name of dirs) {
     const full = path.join(abs, name);
     // 程序目录（软件安装目录内）一律跳过：里面的图片是图标/缩略图/缓存，不是漫画
     if (isReservedAppPath(full)) continue;
+    const key = String(full).replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+    const stamp = folderStamp(full);
+    // 增量：签名与上次一致且记录仍在 → 不读图片，直接复用缓存里的页数/封面/章节。
+    const prev = scanIndex && scanIndex[key];
+    if (prev && prev.stamp === stamp && known && known.has(key)) {
+      const c = known.get(key);
+      freshIndex[key] = prev;
+      entries.push({
+        id: c.id, path: full, folderName: name,
+        title: c.title, code: c.code, bracketTags: c.bracketTags || [],
+        cover: c.cover || '', pageCount: c.pageCount || 0,
+        pages: [], chapters: c.chapters || [], cached: true
+      });
+      continue;
+    }
     const { pages, chapters } = collectPages(full);
     if (!pages.length) continue;
     const meta = parseFolderName(name);
+    freshIndex[key] = { stamp };
     entries.push({
       id: idFrom(full.toLowerCase()),
       path: full,
@@ -190,6 +235,7 @@ function scanRoot(root) {
       chapters
     });
   }
+  if (scanIndex) opts.onIndex && opts.onIndex(freshIndex);
   // Root itself may be a single comic folder.
   if (!entries.length) {
     const { pages, chapters } = collectPages(abs);
@@ -284,4 +330,4 @@ function repairTitle(title, folderName) {
   return out;
 }
 
-module.exports = { parseFolderName, pickTitleFromName, repairTitle, collectPages, scanRoot, browseFolders };
+module.exports = { parseFolderName, pickTitleFromName, repairTitle, collectPages, folderStamp, loadScanIndex, scanRoot, browseFolders };
