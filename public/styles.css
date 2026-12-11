@@ -51,9 +51,12 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .nav-empty{font-size:11px;color:#bbb;padding:4px 14px}
 .sidebar.collapsed .nav-subs,.sidebar.collapsed .nav-expand,.sidebar.collapsed .nav-plus{display:none}
 .nav-item.drop-target{outline:2px dashed var(--accent);outline-offset:-2px;background:var(--accent-soft);color:var(--accent)}
-/* 书库导航项：长按 0.1 秒拖动排序 */
-.nav-item[data-navfolder]{position:relative;cursor:grab}
-.nav-item[data-navfolder]:active,body.nav-dragging .nav-item[data-navfolder]{cursor:grabbing}
+/* 书库导航项：长按 0.1 秒才进入可拖动态，平时是箭头，不给「能随手拖」的暗示 */
+.nav-item.nav-sub{cursor:default}
+.nav-item[data-navfolder]{position:relative;cursor:default}
+body.nav-dragging .nav-item[data-navfolder]{cursor:grab}
+body.nav-dragging .nav-item[data-navfolder]:active,
+body.nav-dragging .nav-item[data-navfolder].dragging{cursor:grabbing}
 .nav-item[data-navfolder].dragging{opacity:.35}
 .nav-item[data-navfolder].drop-before::before,
 .nav-item[data-navfolder].drop-after::after{content:'';position:absolute;left:8px;right:8px;height:2px;background:var(--accent);border-radius:2px;z-index:2}
@@ -150,6 +153,11 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .section h2{font-size:14px;font-weight:600;margin:0 0 14px;color:#444;display:flex;align-items:center;gap:8px}
 .section h2::before{content:"";width:3px;height:14px;background:var(--accent);border-radius:2px}
 .section .more{font-weight:400;font-size:12px;color:#aaa;margin-left:auto}
+/* 首页「最近添加」最后一行下方：入库时间标记 + 每次加两行的「查看更多」 */
+.section-foot{display:flex;align-items:center;justify-content:flex-end;gap:12px;margin-top:12px}
+.home-added-stamp{font-size:12px;color:#999;letter-spacing:.3px;white-space:nowrap}
+.section-foot .more.home-more{margin-left:0;font-size:12px;color:#666;cursor:pointer;border:1px solid #e2e2e2;border-radius:14px;padding:5px 14px;background:#fff;line-height:1.2;white-space:nowrap;transition:color .15s,border-color .15s,background .15s}
+.section-foot .more.home-more:hover{color:var(--accent);border-color:var(--accent);background:#fff8f2}
 /* 详情：相似推荐单行滚动 */
 .rec-section{margin-top:4px}
 .rec-batch{font-weight:400;font-size:12px;color:var(--muted);margin-left:auto;white-space:nowrap}
@@ -181,6 +189,11 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .page-btn.jump{font-weight:500}
 .card{width:100%;background:#fff;border:1px solid #e8e8e8;border-radius:2px;box-shadow:var(--shadow);overflow:hidden;transition:box-shadow .15s,transform .15s;cursor:pointer;container-type:inline-size;content-visibility:auto;contain-intrinsic-size:auto 280px}
 .card:hover{box-shadow:0 3px 12px rgba(0,0,0,.16);transform:translateY(-2px)}
+/* 滚动期间关掉卡片 hover 动效：下滑时鼠标连续扫过卡片，会反复触发阴影/位移/按钮淡入，持续重绘掉帧；停稳即恢复 */
+body.is-scrolling .card{transition:none}
+body.is-scrolling .card:hover{box-shadow:var(--shadow);transform:none}
+body.is-scrolling .card-fav,body.is-scrolling .card-del,body.is-scrolling .card-detail,body.is-scrolling .card-bundle{transition:none}
+body.is-scrolling .card:hover .card-fav,body.is-scrolling .card:hover .card-del,body.is-scrolling .card:hover .card-detail,body.is-scrolling .card:hover .card-bundle{opacity:0}
 .card-cover{position:relative;aspect-ratio:136/190;background:#f6f6f6;overflow:hidden}
 .card-cover img{width:100%;height:100%;object-fit:cover;display:block;-webkit-user-drag:none;user-select:none}
 .card-cover .ph{height:100%;display:flex;align-items:center;justify-content:center;color:#ccc;font-size:12px}
@@ -218,6 +231,8 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .select-dot{position:absolute;right:5.1cqw;top:5.1cqw;width:13.2cqw;height:13.2cqw;box-sizing:border-box;border:1.5cqw solid #fff;border-radius:50%;background:#000;box-shadow:0 0 0 1px rgba(0,0,0,.3),0 1px 3px rgba(0,0,0,.45);z-index:2}
 .select-dot.on::after{content:'';position:absolute;left:1.45cqw;top:1.45cqw;width:7.35cqw;height:7.35cqw;border-radius:50%;background:#fff}
 .card-title{font-size:13.5px;line-height:1.45;font-weight:500;padding:6px 6px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 双语作品名：中文名当主标题，下面一行小字是日文原名 */
+.card-alt{font-size:11px;line-height:1.4;color:#9a9a9a;padding:0 6px 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card-sub{font-size:11.5px;color:#8f8f8f;padding:0 6px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:20px}
 .card-sub .fav{color:var(--accent)}
 .card-sub .dup-only{color:#c07a1e;font-weight:600}
@@ -357,6 +372,7 @@ body.bundle-dragging{cursor:grabbing;user-select:none}
 .detail-pick-bar .btn.danger:disabled{opacity:.45;cursor:not-allowed}
 .detail-head .detail-edit-title.on{color:var(--accent);border-color:var(--accent);background:var(--accent-soft);font-weight:600}
 .detail-title{font-size:17px;font-weight:600;line-height:1.5;margin:0 0 4px}
+.detail-alt-title{font-size:12px;font-weight:400;color:#999;line-height:1.5;margin-top:3px;word-break:break-word}
 /* 详情页标题栏：右侧常驻一个醒目的收藏按键 */
 .detail-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0 0 14px}
 /* 单部作品：按钮紧跟标题，像小窗那样紧凑；合集（右侧有分集）仍保持两端对齐 */
@@ -509,6 +525,16 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .modal-body{padding:18px 20px;overflow:auto;flex:1}
 .modal-foot{display:flex;align-items:center;gap:10px;padding:13px 20px;border-top:1px solid var(--line2)}
 .modal-foot .spacer{flex:1}
+/* ---------- 详情删除标签：清单 + 「标记为无效标签并应用到其他作品」选项 ---------- */
+.del-tag-scope{margin:0 0 14px;color:#666;font-size:13px;line-height:1.8}
+.del-tag-row{align-items:flex-start;margin-bottom:10px}
+.del-tag-row label{padding-top:4px}
+.del-tag-list{display:flex;flex-wrap:wrap;gap:6px;flex:1;min-width:0;padding-top:3px}
+.del-tag-list .chip{margin:0;max-width:100%;overflow-wrap:anywhere}
+.del-ignore-opt{display:flex;align-items:flex-start;gap:9px;margin-top:14px;padding:11px 12px;border:1px solid var(--line2);border-radius:4px;background:#fafafa;cursor:pointer;font-size:13px;color:#555;line-height:1.7}
+.del-ignore-opt:hover{border-color:var(--accent)}
+.del-ignore-opt input{flex:none;margin:4px 0 0;accent-color:var(--accent);cursor:pointer}
+.del-ignore-opt small{display:block;color:#999;font-size:12px;line-height:1.75;margin-top:3px}
 /* ---------- 退出确认卡 ---------- */
 .exit-overlay{position:fixed;inset:0;z-index:300;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(24,24,24,.42);backdrop-filter:blur(3px);animation:exitFade .14s ease-out}
 @keyframes exitFade{from{opacity:0}to{opacity:1}}
