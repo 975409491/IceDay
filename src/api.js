@@ -6,7 +6,7 @@ const os = require('os');
 const store = require('./store');
 const { scanRoot, browseFolders, collectPages, parseFolderName, repairTitle, loadScanIndex } = require('./scanner');
 const { comicFromEntry, applyMetadata, enrich, fetchOnline, testJmLogin, parse18ComicHtml, parseMetadataHtml, isSiteName, guessAlbumId } = require('./metadata');
-const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, APP_ROOT, isAppDir, isUnder } = require('./util');
+const { sendJson, readBody, normalizePath, uniq, splitBilingualTitle, nowISO, idFrom, isImage, APP_ROOT, isAppDir, isUnder } = require('./util');
 const { recycleIds, listRecycle, restoreIds, purgeIds, DELETE_DIR } = require('./recycle');
 const { sameWork, sequelInfo, isSequelPair, findDuplicates, moveDuplicates, listDuplicates, restoreDuplicates, deleteDuplicates, replaceKeeper, ensureFolder, adoptOrphans, compareDuplicate, healDuplicates, duplicateStatus, DUPLICATES_DIR } = require('./duplicates');
 const { FAILED_DIR, LIST_FILE: FAILED_LIST_FILE, inFailedDir, ensureFolder: ensureFailedFolder, writeFailureList, markFailed, restoreFailed, listFailed, failedStatus } = require('./failed');
@@ -784,6 +784,13 @@ function publicComic(c, withPages = false) {
   // 合集的标签/作者/登场人物/作品继承自全部成员（并集），普通作品原样返回。
   const o = Object.assign({}, store.withBundleTags(c));
   delete o.pages;
+  // 双语名只在输出时派生：中文名当主标题，日文原名另给一行副标题，磁盘 title 保持原样。
+  const bilingual = splitBilingualTitle(o.title);
+  o.title = bilingual.title;
+  // 也认记录里显式存的日文原名（将来别的入口写入时同样显示、同样能搜）。
+  o.altTitle = bilingual.altTitle || String(c.altTitle || '');
+  // 只有双语作品才回传完整原名（tooltip 用），普通作品不多带一个重复字段。
+  if (bilingual.altTitle) o.fullTitle = String(c.title || '');
   // 历史数据里 description 常被抓成「上傳者：xxx」一行，展示层一律剥掉，不再显示。
   if (typeof o.description === 'string') {
     o.description = o.description.split('\n').map(x => x.replace(/\s+/g, ' ').trim())
@@ -823,6 +830,10 @@ function bundleMembers(bundle) {
 function snapshotBundleMeta(bundle) {
   const u = store.withBundleTags(bundle);
   for (const k of ['tags', 'authors', 'characters', 'works']) bundle[k] = u[k];
+}
+/** 无效标签库变动会改到成员字段，顺手把磁盘里的合集标签快照也同步一遍。 */
+function refreshBundleSnapshots() {
+  for (const c of store.comics) if (c.isBundle) snapshotBundleMeta(c);
 }
 /** 建/改合集时把其中的抓取失败件移出失败库（只是虚拟分类，文件一动不动）。
  *  理由：合集本身就是「这一部作品的多个版本」，标签从成员并集继承，
@@ -973,11 +984,28 @@ function editComicInfo(c, body) {
   return { comic: publicComic(c), renamed, folderName, title: c.title, code: c.code };
 }
 
+/**
+ * 搜索归一化：NFKC 把全角问号/英数字/半角片假名折成统一写法，再去掉标点与符号
+ * （「」、？/?、・、_、[] 等），折叠空白并小写。
+ * 同一系列的分册标题常混用全角「？」与半角「?」、有无引号、有无副标题，
+ * 逐字包含匹配会把「搜索完整标题」变成只命中其中一部，所以两边都要归一化。
+ */
+function normSearch(v) {
+  return String(v ?? '').normalize('NFKC').toLowerCase()
+    .replace(/[\p{P}\p{S}]/gu, '').replace(/\s+/g, ' ').trim();
+}
+
 function matchQuery(c, q) {
   if (!q) return true;
-  const hay = [c.title, c.folderName, c.code, c.description, c.uploader,
-    ...(c.tags || []), ...(c.authors || []), ...(c.characters || []), ...(c.works || [])].join(' ').toLowerCase();
-  return q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
+  // 双语标题：中文主名和日文原名分别进检索池，两个名字都能搜到；
+  // 用空格隔开而不是整串归一，避免归一化去掉竖线后产生跨段误命中。
+  const bilingual = splitBilingualTitle(c.title);
+  const hay = normSearch([bilingual.title, bilingual.altTitle, c.altTitle,
+    c.folderName, c.code, c.description, c.uploader,
+    ...(c.tags || []), ...(c.authors || []), ...(c.characters || []), ...(c.works || [])].join(' '));
+  // 纯标点关键词归一化后会变空，此时退回字面匹配，别突然放开成全库。
+  const nq = normSearch(q) || String(q ?? '').toLowerCase().trim();
+  return nq.split(' ').filter(Boolean).every(w => hay.includes(w));
 }
 
 function sortComics(list, sort) {
@@ -1150,19 +1178,34 @@ async function handle(req, res, u) {
   if (p === '/api/home' && method === 'GET') {
     const all = visibleComics().filter(c => !c.lost);
     const take = Math.max(2, Math.min(12, Number(store.settings.perRow) || 8));
-    // 高分榜 / 收藏仍是一行；最近添加四行，随机推荐两行。
-    const recentTake = take * 4;
-    const randomTake = take * 2;
+    // 高分榜 / 收藏 / 随机推荐各一行；最近添加默认四行，前端「查看更多」每次加两行，
+    // 由 recent/random 参数按行数要数据，避免一次把整个书库下发给首页。
+    const want = (key, fallback) => {
+      const raw = Number(u.searchParams.get(key));
+      return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : fallback;
+    };
+    const recentTake = Math.min(all.length, Math.max(take, want('recent', take * 4)));
+    const randomTake = Math.min(all.length, Math.max(1, want('random', take)));
+    // 高分榜只认「已发表书评」的评分：只点星星没发表书评、或书评被删掉，都不该继续留在榜上。
+    const topRated = sortComics(all.filter(c => c.rating > 0 && (c.reviews || []).length > 0), 'rating').slice(0, take).map(c => publicComic(c));
+    const newlyAdded = sortComics(all, 'added').slice(0, recentTake).map(c => publicComic(c));
+    const favorites = sortComics(all.filter(c => c.favorite), 'added').slice(0, take).map(c => publicComic(c));
+    const random = (() => {
+      const pool = (u.searchParams.get('pool') || '').split(',').filter(Boolean);
+      const picked = pool.length ? pool.map(id => store.comic(id)).filter(c => c && !c.lost) : sortComics(all, 'random').slice(0, randomTake);
+      return picked.slice(0, randomTake).map(c => publicComic(c));
+    })();
+    // 首页封面是滚动到附近才懒加载的：缺缓存时 /thumb 会在请求里同步解码大图并生成 220px jpg，
+    // 一批图片撞上就是下滑掉帧。像 /api/comics 那样先把本次要显示的（含合集前 5 张成员封面）
+    // 排进高优后台队列，由分批任务提前生成好，滚动时直接命中缓存。
+    const shown = [topRated, newlyAdded, favorites, random].flat();
+    const raw = shown.map(c => store.comic(c.id)).filter(Boolean);
+    const members = raw.filter(c => c.isBundle)
+      .flatMap(c => (c.bundleIds || []).slice(0, 5).map(id => store.comic(id))).filter(Boolean);
+    queueThumbs([...raw, ...members].filter(c => !c.lost), true);
     return sendJson(res, 200, {
-      // 高分榜只认「已发表书评」的评分：只点星星没发表书评、或书评被删掉，都不该继续留在榜上。
-      topRated: sortComics(all.filter(c => c.rating > 0 && (c.reviews || []).length > 0), 'rating').slice(0, take).map(c => publicComic(c)),
-      newlyAdded: sortComics(all, 'added').slice(0, recentTake).map(c => publicComic(c)),
-      favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, take).map(c => publicComic(c)),
-      random: (() => {
-        const pool = (u.searchParams.get('pool') || '').split(',').filter(Boolean);
-        const picked = pool.length ? pool.map(id => store.comic(id)).filter(c => c && !c.lost) : sortComics(all, 'random').slice(0, randomTake);
-        return picked.slice(0, randomTake).map(c => publicComic(c));
-      })()
+      recentTotal: all.length, // 「最近添加」还能再展开多少，前端据此决定是否显示「查看更多」
+      topRated, newlyAdded, favorites, random
     });
   }
 
@@ -1291,7 +1334,7 @@ async function handle(req, res, u) {
     // 成员详情里回传所属合集，便于显示「返回合集」；合集详情回传分册清单。
     if (c.inBundleId) {
       const b = store.comic(c.inBundleId);
-      if (b) out.bundleInfo = { id: b.id, title: b.title, order: (b.bundleIds || []).indexOf(c.id) + 1, total: (b.bundleIds || []).length };
+      if (b) out.bundleInfo = { id: b.id, title: splitBilingualTitle(b.title).title, order: (b.bundleIds || []).indexOf(c.id) + 1, total: (b.bundleIds || []).length };
     }
     if (c.isBundle) out.bundleItems = bundleMembers(c).map((m, i) => ({
       ...publicComic(m), order: i + 1, pages: m.pageCount || 0
@@ -2275,8 +2318,10 @@ async function handle(req, res, u) {
     const names = Array.isArray(body.names) ? body.names : [body.name];
     const clean = [...new Set(names.map(x => String(x || '').trim()).filter(Boolean))];
     if (!clean.length) return sendJson(res, 400, { error: '标签不能为空' });
+    // 详情页删标签也能顺手登记无效标签；站点抓回来的值可能比手工输入长，这里放宽上限，
+    // 否则「删除并应用」会因为一个长标签整批失败。
     for (const name of clean) {
-      if (name.length > 60) return sendJson(res, 400, { error: '标签过长（最多 60 字）' });
+      if (name.length > 200) return sendJson(res, 400, { error: '标签过长（最多 200 字）' });
     }
     let comics = 0, removed = 0;
     for (const name of clean) {
@@ -2287,6 +2332,7 @@ async function handle(req, res, u) {
       const r = store.purgeIgnoredTag(field, name);
       comics += r.comics; removed += r.removed;
     }
+    refreshBundleSnapshots();
     store.save();
     return sendJson(res, 200, { items: store.ignoredTags, comics, removed, field, label: LABEL[field] });
   }
@@ -2335,12 +2381,14 @@ async function handle(req, res, u) {
     const field = String(u.searchParams.get('field') || '').trim();
     const name = String(u.searchParams.get('name') || '').trim();
     store.releaseIgnoredTag(field, name);
+    refreshBundleSnapshots();
     store.save();
     return sendJson(res, 200, { items: store.ignoredTags });
   }
   // 全库重新清理一遍：新增书库、批量抓取之后可以手动跑，清掉后来混进来的无效标签。
   if (p === '/api/ignored-tags/purge' && method === 'POST') {
     const r = store.purgeIgnoredAll();
+    refreshBundleSnapshots();
     store.save();
     return sendJson(res, 200, { items: store.ignoredTags, comics: r.comics, removed: r.removed });
   }
