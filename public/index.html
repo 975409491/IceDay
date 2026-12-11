@@ -67,6 +67,10 @@
 <div class="overlay" id="overlay" hidden></div>
 <div class="reader" id="reader" hidden></div>
 <div id="toast" class="toast" hidden></div>
+<!-- 耗时操作（刷新/添加）：模糊整页 + 屏幕中心转圈；短暂完成时不显示 -->
+<div class="busy-overlay" id="busyOverlay" hidden>
+  <div class="busy-box"><div class="busy-spinner"></div><div class="busy-text" id="busyText">正在处理，请稍候…</div></div>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>
