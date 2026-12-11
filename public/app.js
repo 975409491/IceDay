@@ -54,6 +54,19 @@ function visibleMeta(arr, field) {
     .filter(t => t.field === field).map(t => String(t.name == null ? '' : t.name).trim().toLowerCase()));
   return (Array.isArray(arr) ? arr : []).filter(v => !ignored.has(String(v == null ? '' : v).trim().toLowerCase()));
 }
+/** 每部作品可记住封面方向：旋转 0/90/180/270 + 左右镜像。用 CSS 变量统一作用到所有封面。 */
+function coverState(c) {
+  const r = Number(c?.coverRotate);
+  return { rot: [0, 90, 180, 270].includes(r) ? r : 0, mirror: !!c?.coverMirror };
+}
+function coverClass(c) {
+  const s = coverState(c);
+  return `cover-r${s.rot}${s.mirror ? ' cover-mirror' : ''}`;
+}
+function coverStyle(c) {
+  const s = coverState(c);
+  return `--cov-rot:${s.rot}deg;--cov-flip:${s.mirror ? -1 : 1}`;
+}
 /** 详情页分类标签默认铺开的数量：约 2–3 行，超出才折叠（合集仍全部铺开）。 */
 const DETAIL_TAGS_SHOWN = 24;
 /**
@@ -566,7 +579,7 @@ function card(c, subText, subTitle, fromRec = false) {
     : `<button class="card-fav ${c.favorite ? 'on' : ''}" data-fav="${c.id}" title="${c.favorite ? '取消收藏' : '收藏'}">${c.favorite ? '♥' : '♡'}</button>
       <button class="card-del" data-delcomic="${c.id}" title="删除作品">×</button>
       <button class="card-detail" data-detail="${c.id}">详情</button>`;
-  return `<div class="card ${c.lost ? 'lost' : ''} ${c.isBundle ? 'bundle' : ''} ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" ${attrs}>
+  return `<div class="card ${coverClass(c)} ${c.lost ? 'lost' : ''} ${c.isBundle ? 'bundle' : ''} ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" style="${coverStyle(c)}" ${attrs}>
     <div class="card-cover">${cover}${controls}${c.inFailed ? '<span class="card-flag">抓取失败</span>' : ''}</div>
     <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
     <div class="card-sub"${tip ? ` title="${esc(tip)}"` : ''}>${sub ? esc(sub) : '&nbsp;'}</div>
@@ -1096,6 +1109,7 @@ function viewProfile() {
 /* ---------------- detail ---------------- */
 function viewDetail() {
   const c = state.detail;
+  const cov = coverState(c);
   const isBundle = !!c.isBundle;
   const tags = visibleMeta(c.tags, 'tags');
   // 合集标签是成员并集，可能很多：一律全部铺开、自然换行，不做折叠；普通作品默认铺 2–3 行。
@@ -1115,7 +1129,7 @@ function viewDetail() {
   const bundlePart = c.isBundle ? `<div class="bundle-parts" id="bundleParts">
       <div class="bundle-parts-head">选择第几部（共 ${bundleItems.length} 部）<span class="hint">横向滑动查看，点封面进入</span></div>
       <div class="bundle-part-viewport" id="bundleViewport">${bundleItems.length ? bundleItems.map(m =>
-        `<button class="bundle-part" data-bundlepart="${esc(m.id)}"><span class="bp-cover">${m.coverUrl ? `<img loading="lazy" src="${m.coverUrl}" alt="">` : '<span class="bp-ph">无封面</span>'}<span class="bp-no">${m.order}</span></span><span class="bp-text"><b>${esc(m.title)}</b><small>${m.pages || 0} 页${m.code ? ' · 禁漫号 ' + esc(m.code) : ''}</small></span></button>`).join('')
+        `<button class="bundle-part ${coverClass(m)}" style="${coverStyle(m)}" data-bundlepart="${esc(m.id)}"><span class="bp-cover">${m.coverUrl ? `<img loading="lazy" src="${m.coverUrl}" alt="">` : '<span class="bp-ph">无封面</span>'}<span class="bp-no">${m.order}</span></span><span class="bp-text"><b>${esc(m.title)}</b><small>${m.pages || 0} 页${m.code ? ' · 禁漫号 ' + esc(m.code) : ''}</small></span></button>`).join('')
         : '<div class="hint" style="margin:8px 0">分册暂不可用，可在合集设置里编辑。</div>'}</div>
       ${bundleItems.length ? `<div class="bundle-nav" id="bundleNav" style="display:none">
         <button class="rec-arrow" id="bundlePrev" title="上一部">‹</button>
@@ -1148,7 +1162,7 @@ function viewDetail() {
     <div class="detail-head-actions">${titleEditBtn}${favBtn}</div></div>
   ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。可在左栏「回收站」一键还原，或彻底清空释放磁盘空间。</div>` : ''}
   ${inBundle}
-  <div class="detail${c.isBundle ? ' has-bundle' : ''}">
+  <div class="detail ${coverClass(c)}${c.isBundle ? ' has-bundle' : ''}" style="${coverStyle(c)}">
     <div class="detail-cover">${c.lost ? '<div class="detail-lost">关联漫画已失联</div>'
       : c.isBundle ? (() => {
         const imgs = (c.bundleCovers || []).slice(0, 5);
@@ -1156,7 +1170,8 @@ function viewDetail() {
       })()
       : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '')}
       <div class="cover-foot">${c.isBundle ? `${bundleItems.length} 部作品` : `${c.chapters?.length || 1} 个章节`} · 共 ${c.pageCount} 页
-      <div class="chapter-list">${(c.chapters || []).map(ch => `<span class="chip click" data-chapter="${ch.start}">${esc(ch.name)} (${ch.count})</span>`).join('')}</div></div>
+      <div class="chapter-list">${(c.chapters || []).map(ch => `<span class="chip click" data-chapter="${ch.start}">${esc(ch.name)} (${ch.count})</span>`).join('')}</div>
+      <div class="cover-tools"><button type="button" class="cover-tool" data-coverrotate="${c.id}" title="顺时针旋转封面 90°（当前 ${cov.rot}°）">↻ 旋转</button><button type="button" class="cover-tool ${cov.mirror ? 'on' : ''}" data-covermirror="${c.id}" title="左右镜像封面（当前${cov.mirror ? '已' : '未'}镜像）">⇋ 镜像</button><span class="cover-state">${cov.rot}°${cov.mirror ? ' · 已镜像' : ''}</span></div></div>
     </div>
     <div class="detail-info">
       <div class="field"><label>禁漫号</label><div class="field-values"><span class="code-text">${esc(c.code || '—')}</span>
@@ -1319,6 +1334,15 @@ function viewRecommendations() {
     </div></div>`;
 }
 
+/** 调整封面方向：旋转按钮按 0→90→180→270 循环，镜像按钮独立开关；保存到作品记录。 */
+async function setCoverTransform(id, patch) {
+  try {
+    await api('/api/comics/' + encodeURIComponent(id) + '/cover', { method: 'POST', body: patch });
+    await go('detail', { comicId: id }, true);
+    toast('封面方向已更新');
+  } catch (e) { toast('调整失败：' + (e.message || '未知错误')); }
+}
+
 /* ---------------- 详情：相似推荐滚动 ---------------- */
 let recTimer = null, recDragging = false, recResumeAt = 0;
 /** 用户主动拖动推荐进度条 / 横向滚动后，2 秒内不自动推进轮播。 */
@@ -1369,9 +1393,12 @@ function adaptWideCover() {
     const w = img.naturalWidth, h = img.naturalHeight;
     if (!w || !h) return;
     const ratio = w / h;
+    // 旋转 90/270 后视觉宽高比取倒数；列宽要跟着换，否则旋转后的封面会溢出。
+    const rot = coverState(state.detail).rot;
+    const shown = (rot === 90 || rot === 270) ? 1 / ratio : ratio;
     // 普通封面按 136/190 竖版显示；只有明显更宽（>1.1:1）的横条图才需要适配
-    if (ratio <= 1.1) return;
-    detail.style.setProperty('--wide-cover-ratio', String(ratio));
+    if (shown <= 1.1) return;
+    detail.style.setProperty('--wide-cover-ratio', String(shown));
     detail.classList.add('wide-cover');
   };
   if (img.complete) apply();
@@ -4046,7 +4073,7 @@ document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
   if (t.closest('.reader-menu') && !t.closest('button')) return;
-  const btn = t.closest('button,[data-read],[data-recread],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-deltag],[data-bundledel],[data-bundleedit],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readerpreset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage],[data-dupcompare],[data-duprestore],[data-failedrestore],[data-basepreset],[data-bundlepart],[data-bundlegoto],[data-bmove],[data-bremove],[data-badd],[data-igndel]');
+  const btn = t.closest('button,[data-read],[data-recread],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-deltag],[data-bundledel],[data-bundleedit],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readerpreset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage],[data-dupcompare],[data-duprestore],[data-failedrestore],[data-basepreset],[data-bundlepart],[data-bundlegoto],[data-bmove],[data-bremove],[data-badd],[data-igndel],[data-coverrotate],[data-covermirror]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
@@ -4094,6 +4121,14 @@ document.addEventListener('click', async e => {
   }
   if (d.readfrom0) return openReader(d.readfrom0, 0).catch(x => toast(x.message));
   if (d.clearprogress) return clearReadProgress(d.clearprogress);
+  if (d.coverrotate) {
+    const c = knownComic(d.coverrotate) || state.detail;
+    return setCoverTransform(d.coverrotate, { rotate: (coverState(c).rot + 90) % 360 });
+  }
+  if (d.covermirror) {
+    const c = knownComic(d.covermirror) || state.detail;
+    return setCoverTransform(d.covermirror, { mirror: !coverState(c).mirror });
+  }
   if (d.bmread) return openBookmark(d.bmread);
   if (d.bmedit) return editBookmarkReason(d.bmedit);
   if (d.bmdel) return deleteBookmark(d.bmdel);

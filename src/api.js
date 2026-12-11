@@ -1311,7 +1311,7 @@ async function handle(req, res, u) {
     return sendJson(res, 200, purgeIds(ids));
   }
 
-  const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|bundleMeta|progress|refresh|shelfTag|habit|fetch-metadata)$/);
+  const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|bundleMeta|progress|cover|refresh|shelfTag|habit|fetch-metadata)$/);
   if (action && method === 'POST') {
     const c = store.comic(decodeURIComponent(action[1]));
     if (!c) return sendJson(res, 404, { error: '作品不存在' });
@@ -1385,6 +1385,15 @@ async function handle(req, res, u) {
       snapshotBundleMeta(c);
       store.upsertComic(c);
       return sendJson(res, 200, { ok: true, members: members.length, changed, comic: publicComic(c, true) });
+    }
+    if (what === 'cover') {
+      // 封面方向（旋转 + 左右镜像）按作品记住，所有展示封面处统一套用。
+      const r = Number(body.rotate);
+      c.coverRotate = [0, 90, 180, 270].includes(r) ? r : (c.coverRotate || 0);
+      if ('mirror' in body) c.coverMirror = !!body.mirror;
+      c.coverUpdatedAt = nowISO();
+      store.save();
+      return sendJson(res, 200, { ok: true, rotate: c.coverRotate, mirror: !!c.coverMirror });
     }
     if (what === 'progress') {
       if (body.clear === true) {

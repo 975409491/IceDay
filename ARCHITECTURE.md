@@ -109,6 +109,7 @@ start.bat / npm start
 | `title` / `folderName` / `path` / `folderRoot` | 展示名、磁盘文件夹名、绝对路径、所属书库根 |
 | `code` | 禁漫号（支持 `JM123456` / 纯数字 / 下划线约定） |
 | `cover` / `pageCount` / `chapters` | 封面文件路径、页数、章节分组（由 `scanRoot()/collectPages()` 派生） |
+| `coverRotate` / `coverMirror` | 封面方向：旋转 0/90/180/270 与左右镜像；所有封面展示处统一套用 |
 | `tags` / `authors` / `characters` / `works` | 四类元数据；无效标签与排除表按字段精确作用 |
 | `description` / `uploader` / `publishDate` | 抓取/粘贴导入的文本字段 |
 | `metaSource` | `local`（文件夹解析）/ `online` / `html` / `manual` / `bundle` |
@@ -392,6 +393,7 @@ queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
 | `meta` | `tags/authors/characters/works[]`, `title/code/description/uploader`, `excludedMeta` | 手工编辑元数据；删掉的值登记排除，加回则解除；`metaSource='manual'` |
 | `bundleMeta` | `field, op(add/remove/rename), value 或 from/to` | **仅合集**：同步修改所有分册，见 §2.3 |
 | `progress` | `page` 或 `clear=true` | 0-based 页索引 + `lastRead`；节流写盘 |
+| `cover` | `rotate?`, `mirror?` | 封面方向：旋转角度限 0/90/180/270，镜像独立开关；前端所有封面处统一套用 |
 | `refresh` | — | 重扫页数/章节/封面 |
 | `shelfTag` | `tag, remove?` | 作品级 shelfTags 增删 |
 | `habit` | `habitId` | 本部阅读习惯；空串恢复默认 |

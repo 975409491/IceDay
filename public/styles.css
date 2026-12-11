@@ -274,7 +274,7 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 /* ---------- detail ---------- */
 .detail-back{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#888;margin-bottom:18px}
 .detail-back:hover{color:var(--accent)}
-.detail{display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);gap:42px;max-width:1120px}
+.detail{--cvh:340px;display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);gap:42px;max-width:1120px}
 /* 合集：右侧再多一栏放分册，铺满可用宽度（不再挤在中间、右边留大片空白）。 */
 .detail.has-bundle{grid-template-columns:minmax(230px,300px) minmax(300px,1fr) minmax(420px,1.2fr);gap:30px;max-width:none}
 .detail-parts{min-width:0}
@@ -288,7 +288,20 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .detail.wide-cover>.detail-cover>.detail-stack{width:100%;aspect-ratio:auto;height:var(--cvh)}
 .detail.wide-cover>.detail-cover .bundle-sheet{object-fit:contain;background:#eceff3}
 .detail.wide-cover .bundle-part{flex-basis:clamp(180px,calc((100% - 14px) / 2),340px)}
+/* 封面方向：旋转/镜像只改视觉，不改卡片占位。90/270 时把图片框换成竖条再旋转，避免溢出。 */
+.card .card-cover img,.card .bundle-sheet,.bundle-part .bp-cover img,
+.detail-cover>img,.detail-cover .bundle-sheet{transform:rotate(var(--cov-rot,0deg)) scaleX(var(--cov-flip,1));transform-origin:center}
+.card.cover-r90 .card-cover img,.card.cover-r270 .card-cover img,
+.bundle-part.cover-r90 .bp-cover img,.bundle-part.cover-r270 .bp-cover img{object-fit:contain}
+.detail.cover-r90>.detail-cover>img,.detail.cover-r270>.detail-cover>img,
+.detail.wide-cover.cover-r90>.detail-cover>img,.detail.wide-cover.cover-r270>.detail-cover>img{width:var(--cvh);height:auto;max-width:none}
+.detail.cover-r90>.detail-cover .bundle-sheet.sheet-0,.detail.cover-r270>.detail-cover .bundle-sheet.sheet-0,
+.detail.wide-cover.cover-r90>.detail-cover .bundle-sheet.sheet-0,.detail.wide-cover.cover-r270>.detail-cover .bundle-sheet.sheet-0{width:var(--cvh);height:auto;left:50%;top:50%;object-fit:initial;transform:translate(-50%,-50%) rotate(var(--cov-rot)) scaleX(var(--cov-flip))}
 .detail-cover .cover-foot{margin-top:14px;font-size:12px;color:#aaa;line-height:1.8;border-top:1px solid var(--line2);padding-top:10px}
+.cover-tools{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
+.cover-tool{padding:3px 8px;border:1px solid var(--line);border-radius:4px;background:#fff;color:#666;font-size:11px;cursor:pointer}
+.cover-tool:hover,.cover-tool.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.cover-state{color:#bbb;font-size:11px}
 .detail-cover .cover-tags{color:var(--muted);font-weight:500}
 .detail-title{font-size:17px;font-weight:600;line-height:1.5;margin:0 0 4px}
 /* 详情页标题栏：右侧常驻一个醒目的收藏按键 */
