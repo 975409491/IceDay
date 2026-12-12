@@ -189,6 +189,90 @@ class Store {
     return true;
   }
 
+  /** 按路径取书库条目（Windows 大小写不敏感）。 */
+  folderByPath(p) {
+    const key = String(p || '').toLowerCase();
+    return this.data.folders.find(f => f.path.toLowerCase() === key) || null;
+  }
+
+  /**
+   * 按前端给出的完整「路径 + 层级」列表重排/升级书库导航。
+   * 层级：1 = 左侧一级导航项，2 = 「本地库」下的二级项（默认）。
+   * 必须覆盖当前全部书库且不重复，避免前端漏传导致书库丢失。
+   */
+  setFolderTree(items) {
+    const norm = p => String(p || '').toLowerCase();
+    const cur = this.data.folders;
+    if (!Array.isArray(items) || items.length !== cur.length) return false;
+    const paths = items.map(x => norm(x && x.path));
+    if (new Set(paths).size !== cur.length) return false;
+    if (cur.some(f => !paths.includes(norm(f.path)))) return false;
+    if (items.some(x => ![1, 2].includes(Number(x && x.level)))) return false;
+    const byPath = new Map(cur.map(f => [norm(f.path), f]));
+    this.data.folders = items.map(x => {
+      const f = byPath.get(norm(x.path));
+      f.level = Number(x.level) === 1 ? 1 : 2;
+      return f;
+    });
+    this.save();
+    return true;
+  }
+
+  /** 只改导航层级，不改顺序。 */
+  setFolderLevel(p, level) {
+    const f = this.folderByPath(p);
+    if (!f) throw new Error('书库不存在');
+    f.level = Number(level) === 1 ? 1 : 2;
+    this.save();
+    return f;
+  }
+
+  /**
+   * 重命名书库在软件里的显示名：只改内存数据里的 name 字段，
+   * 绝不动磁盘文件夹真实名称、也不改任何作品路径。
+   */
+  renameFolderDisplay(p, name) {
+    const f = this.folderByPath(p);
+    if (!f) throw new Error('书库不存在');
+    const n = String(name || '').trim();
+    if (!n) throw new Error('显示名称不能为空');
+    if (n.length > 40) throw new Error('显示名称不能超过 40 个字符');
+    f.name = n;
+    this.save();
+    return f;
+  }
+
+  /**
+   * 书库文件夹被整体移动到别处后，批量更新书库根路径与所有作品里指向它的路径。
+   * 只在磁盘移动成功后调用；章节是 {name,start,count} 结构，不含路径，无需处理。
+   */
+  relocateFolder(oldPath, newPath) {
+    const f = this.folderByPath(oldPath);
+    if (!f) throw new Error('书库不存在');
+    const oldKey = String(oldPath).toLowerCase();
+    const rep = p => {
+      if (!p || typeof p !== 'string') return p;
+      const k = p.toLowerCase();
+      if (k === oldKey) return newPath;
+      if (k.startsWith(oldKey + '\\') || k.startsWith(oldKey + '/')) return newPath + p.slice(oldPath.length);
+      return p;
+    };
+    f.path = newPath;
+    let comics = 0;
+    for (const c of this.data.comics) {
+      let hit = false;
+      for (const key of ['path', 'folderPath', 'cover', 'folderRoot', 'originalPath', 'recycledPath']) {
+        if (!c[key]) continue;
+        const next = rep(c[key]);
+        if (next !== c[key]) hit = true;
+        c[key] = next;
+      }
+      if (hit) comics++;
+    }
+    this.save();
+    return { folder: f, comics };
+  }
+
   collection(id) { return this.data.collections.find(c => c.id === id); }
   addCollection(name) {
     const n = String(name || '').trim();
@@ -259,7 +343,8 @@ class Store {
       comics++;
       pages += c.pageCount || 0;
       if (c.favorite) favorites++;
-      if (c.rating > 0) rated++;
+      // 只有已发表书评的评分才算数（点与未发表的临时评分不进入统计）
+      if (c.rating > 0 && (c.reviews || []).length) rated++;
       reviews += (c.reviews || []).length;
     }
     let missingFolders = 0;
