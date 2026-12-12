@@ -22,12 +22,18 @@ function isReservedAppPath(full) {
 
 /** Extract bracket blocks such as 【xx】, [xx], (xx). */
 function bracketBlocks(name) {
-  const re = /【([^】]*)】|\[([^\]]*)\]|\(([^)]*)\)|\（([^）]*)\）/g;
+  // 全角/半角括号可能混用（如「（36）」），开闭括号分别匹配。
+  const re = /【([^】]*)】|\[([^\]]*)\]|[(（]([^)）]*)[)）]/g;
   const out = [];
   let m;
   while ((m = re.exec(name)) !== null) {
-    out.push({ text: m[1] ?? m[2] ?? m[3] ?? m[4] ?? '', start: m.index, end: re.lastIndex });
+    out.push({ text: m[1] ?? m[2] ?? m[3] ?? '', start: m.index, end: re.lastIndex });
   }
+  // 文件夹名偶尔漏掉右括号（如「[中國翻訳85345」）：把末尾未闭合的括号内容也当标签，
+  // 否则它会被当成作品名的一部分。
+  const tail = String(name || '').replace(/(?:[A-Za-z]{0,4}[-_]?)?\d{5,9}\s*$/, '');
+  const open = /[\[【(（]([^\[\]【】()（）]*)$/.exec(tail);
+  if (open) out.push({ text: open[1], start: open.index, end: tail.length });
   return out;
 }
 
@@ -44,15 +50,20 @@ function splitTitleCode(name) {
   return { index: m.index, code: m[1].toUpperCase().replace(/_/g, '-'), end: m.index + m[0].length };
 }
 
-/** Extract a trailing "禁漫号" like JM286368 / 286368 / ABC-123456. */
+/** Extract a trailing "禁漫号" like JM286368 / 286368. 以末尾纯数字为准。 */
 function extractCode(name) {
   const split = splitTitleCode(name);
   if (split) return split.code;
   const cleaned = name.replace(/[\[\]【】()（）]/g, ' ').trim();
-  let m = cleaned.match(/([A-Za-z]{1,4}[-_]?\d{4,9})\s*$/);
-  if (m) return m[1].toUpperCase().replace('_', '-');
-  m = cleaned.match(/(\d{5,9})\s*$/);
-  return m ? m[1] : '';
+  // 禁漫号是末尾数字。不要抢标题里的英文尾巴：
+  // 「Belfast1241322」的编号是 1241322，而不是 FAST1241322；「Beyond Blue579338」同理。
+  let m = cleaned.match(/(\d{5,9})\s*$/);
+  if (m) return m[1];
+  m = cleaned.match(/\bJM[-_]?(\d{4,9})\s*$/i);
+  if (m) return m[1];
+  // 仅保留「字母-数字」这种明确用分隔符标出的编号（如 ABC-123456）。
+  m = cleaned.match(/([A-Za-z]{1,4})[-_](\d{4,9})\s*$/);
+  return m ? (m[1] + '-' + m[2]).toUpperCase() : '';
 }
 
 /** keepNumbers=true 时保留作品名自带的数字（下划线已明确标出禁漫号的位置）。 */
@@ -90,7 +101,8 @@ function pickTitleFromName(raw, code) {
   const candidates = parts.map(s => {
     let t = cleanTitle(s, false);
     if (codeRe) t = t.replace(codeRe, ' ');
-    t = t.replace(/[_\-—·,.、|]+/g, ' ').replace(/\s+/g, ' ').trim();
+    // 只清理首尾的分隔符，保留标题内部的标点（「NTRせ。-寝取らせ…」不能变成「NTRせ。 寝取らせ…」）。
+    t = t.replace(/^[\s_\-—·,.、|]+|[\s_\-—·,.、|]+$/g, '').replace(/\s+/g, ' ').trim();
     return t;
   }).filter(t => t && t.length >= 2 && !/^\d+$/.test(t) && !NAME_NOISE_RE.test(t));
   if (!candidates.length) return '';
@@ -104,8 +116,9 @@ function parseFolderName(folderName) {
   const split = splitTitleCode(raw);
   const code = split ? split.code : extractCode(raw);
   const title = pickTitleFromName(raw, code) || cleanTitle(raw) || raw;
-  const bracketTags = uniq(bracketBlocks(raw).map(b => cleanTitle(b.text)).filter(t => t && t.length <= 20));
-  return { title, code, bracketTags, folderName: raw };
+  const allBracketTexts = uniq(bracketBlocks(raw).map(b => cleanTitle(b.text)).filter(Boolean));
+  const bracketTags = allBracketTexts.filter(t => t.length <= 20);
+  return { title, code, bracketTags, allBracketTexts, folderName: raw };
 }
 
 /** Collect images of a comic folder, flattening chapter sub-folders when needed. */
@@ -223,4 +236,52 @@ function browseFolders(input) {
   return { current: base, parent: parent === base ? '' : parent, dirs, root: false };
 }
 
-module.exports = { parseFolderName, pickTitleFromName, collectPages, scanRoot, browseFolders };
+/** 标题词元比较用的键：忽略大小写与首尾分隔符。 */
+function tokenKey(s) {
+  return String(s || '').toLowerCase().replace(/^[\s_\-—·,.、|]+|[\s_\-—·,.、|]+$/g, '');
+}
+
+/**
+ * 修复旧版写进标题里的括号标签 / 禁漫号。
+ * 只删除能从文件夹名括号中「证实」是标签的词，不推翻已经正确的书名；
+ * 只有纯编号标题（旧版把禁漫号当书名）才整体替换。
+ */
+function repairTitle(title, folderName) {
+  const raw = String(title || '').replace(/\s+/g, ' ').trim();
+  const meta = parseFolderName(folderName);
+  if (!raw || !meta.title || raw === meta.title) return raw;
+
+  // 旧版把禁漫号 / v2 / 435 这类编号当成了书名。
+  if (/^(?:[A-Za-z]{1,4})?\d{1,9}$/i.test(raw.replace(/\s+/g, ''))) {
+    const tags = meta.allBracketTexts || [];
+    const low = meta.title.toLowerCase();
+    const hits = tags.filter(t => t && low.includes(t.toLowerCase()));
+    // 「[作者][作品名]编号」没有括号外文本时，取最长的括号段当作品名。
+    const best = hits.length >= 2 ? hits.slice().sort((a, b) => b.length - a.length)[0] : meta.title;
+    return /^\d+$/.test(best) ? raw : best;
+  }
+
+  const drop = new Set();
+  for (const tag of meta.allBracketTexts || []) {
+    for (const tok of String(tag).split(/\s+/)) {
+      if (tok.length < 2 || /^\d+$/.test(tok)) continue;
+      // 这个名字本身也含有该词，说明它可能不是标签，不能删。
+      if (meta.title.toLowerCase().includes(tok.toLowerCase())) continue;
+      drop.add(tokenKey(tok));
+    }
+  }
+  let out = raw.split(' ').filter(t => t && !drop.has(tokenKey(t))).join(' ');
+  if (meta.code) {
+    // 只剥掉标题末尾的禁漫号，避免误伤标题内部的数字。
+    const re = new RegExp(meta.code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*$', 'i');
+    out = out.replace(re, ' ');
+  }
+  out = out.replace(/\s+/g, ' ').replace(/^[\s_\-—·,.、|]+|[\s_\-—·,.、|]+$/g, '').trim();
+  if (!out) return meta.title;
+  if (out.length < 2) return meta.title;
+  // 删完只剩英文/数字碎片（如 aiwei、1280x），说明删过头了，用解析结果。
+  if (/^[A-Za-z0-9]+$/.test(out) && meta.title.length > out.length) return meta.title;
+  return out;
+}
+
+module.exports = { parseFolderName, pickTitleFromName, repairTitle, collectPages, scanRoot, browseFolders };
