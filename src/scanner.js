@@ -15,8 +15,23 @@ function bracketBlocks(name) {
   return out;
 }
 
+/**
+ * 命名约定：下划线用来分隔「作品名里的数字」与「禁漫号」，下划线前才是真正的作品名。
+ * 例：ハメられたがり 5_1496080 → 标题「ハメられたがり 5」，禁漫号 1496080。
+ * 下划线后紧跟的编号即禁漫号，后面即使还有 [DL版] 之类的后缀也不属于作品名。
+ */
+const UNDERSCORE_CODE = /_([A-Za-z]{1,4}[-_]?\d{4,9}|\d{5,9})(?![0-9A-Za-z])/i;
+
+function splitTitleCode(name) {
+  const m = UNDERSCORE_CODE.exec(name);
+  if (!m) return null;
+  return { index: m.index, code: m[1].toUpperCase().replace(/_/g, '-'), end: m.index + m[0].length };
+}
+
 /** Extract a trailing "禁漫号" like JM286368 / 286368 / ABC-123456. */
 function extractCode(name) {
+  const split = splitTitleCode(name);
+  if (split) return split.code;
   const cleaned = name.replace(/[\[\]【】()（）]/g, ' ').trim();
   let m = cleaned.match(/([A-Za-z]{1,4}[-_]?\d{4,9})\s*$/);
   if (m) return m[1].toUpperCase().replace('_', '-');
@@ -24,13 +39,11 @@ function extractCode(name) {
   return m ? m[1] : '';
 }
 
-function cleanTitle(s) {
-  return s
-    .replace(/JM[-_]?\d{4,9}/gi, '')
-    .replace(/\b\d{5,9}\b/g, '')
-    .replace(/[\[\]【】()（）]/g, ' ')
-    .replace(/^[_\-—\s·,.、|]+|[_\-—\s·,.、|]+$/g, '')
-    .trim();
+/** keepNumbers=true 时保留作品名自带的数字（下划线已明确标出禁漫号的位置）。 */
+function cleanTitle(s, keepNumbers) {
+  let out = s.replace(/[\[\]【】()（）]/g, ' ');
+  if (!keepNumbers) out = out.replace(/JM[-_]?\d{4,9}/gi, '').replace(/\b\d{5,9}\b/g, '');
+  return out.replace(/^[_\-—\s·,.、|]+|[_\-—\s·,.、|]+$/g, '').trim();
 }
 
 /**
@@ -38,21 +51,25 @@ function cleanTitle(s) {
  * The middle segment (between the 1st and 2nd bracket block) is the display title.
  */
 function parseFolderName(folderName) {
-  const blocks = bracketBlocks(folderName);
-  const code = extractCode(folderName);
+  const split = splitTitleCode(folderName);
+  const code = split ? split.code : extractCode(folderName);
+  // 下划线及其后的编号不算作品名，先裁掉再按括号规则提取标题
+  const namePart = split ? folderName.slice(0, split.index) : folderName;
+  const blocks = bracketBlocks(namePart);
+  const keepNumbers = !!split;
   let title = '';
 
   if (blocks.length >= 2) {
-    title = folderName.slice(blocks[0].end, blocks[1].start);
-    if (!cleanTitle(title)) title = folderName.slice(blocks[blocks.length - 1].end);
+    title = namePart.slice(blocks[0].end, blocks[1].start);
+    if (!cleanTitle(title, keepNumbers)) title = namePart.slice(blocks[blocks.length - 1].end);
   } else if (blocks.length === 1) {
-    title = folderName.slice(blocks[0].end);
+    title = namePart.slice(blocks[0].end);
   } else {
-    title = folderName;
+    title = namePart;
   }
-  title = cleanTitle(title) || cleanTitle(folderName) || folderName;
+  title = cleanTitle(title, keepNumbers) || cleanTitle(namePart, keepNumbers) || cleanTitle(folderName) || folderName;
 
-  const bracketTags = uniq(blocks.map(b => cleanTitle(b.text)).filter(t => t && t.length <= 20));
+  const bracketTags = uniq(bracketBlocks(folderName).map(b => cleanTitle(b.text)).filter(t => t && t.length <= 20));
   return { title, code, bracketTags, folderName };
 }
 
