@@ -49,8 +49,7 @@ class Store {
     this._facetsRev = -1;
     this._statsCache = null;
     this._statsRev = -1;
-    let dirty = this.compactExcludedMeta();
-    if (this.normalizeTitles()) dirty = true;
+    let dirty = this.normalizeTitles();
     if (this.normalizeCollections()) dirty = true;
     if (this.normalizeLocalTags()) dirty = true;
     if (dirty) this.save();
@@ -150,44 +149,6 @@ class Store {
     } catch (_) {
       return DEFAULT();
     }
-  }
-
-  /**
-   * 一次性精简旧数据：无效标签现在由全局 ignoredTags 统一拦截，不需要给每部作品各抄一份。
-   * 旧版把 96 条全局无效标签写进 2696 部作品的 excludedMeta，共 258851/258863 条冗余登记，
-   * 让 library.json 凭空多出约 4.7MB。这里只删「与全局清单同字段同名」的登记；
-   * 用户单独删过、且不在全局清单里的值会原样保留。改动前自动留一份 .bak。
-   */
-  compactExcludedMeta() {
-    const byField = new Map();
-    for (const t of (this.data.ignoredTags || [])) {
-      const key = String(t.name || '').trim().toLowerCase();
-      if (!META_FIELDS.includes(t.field) || !key) continue;
-      if (!byField.has(t.field)) byField.set(t.field, new Set());
-      byField.get(t.field).add(key);
-    }
-    if (!byField.size) return false;
-    let changed = false, removed = 0, comics = 0;
-    for (const c of this.data.comics || []) {
-      const ex = c.excludedMeta;
-      if (!ex || typeof ex !== 'object' || Array.isArray(ex)) continue;
-      let touched = false;
-      for (const [field, keys] of byField) {
-        const arr = ex[field];
-        if (!Array.isArray(arr) || !arr.length) continue;
-        const next = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
-        if (next.length === arr.length) continue;
-        removed += arr.length - next.length;
-        if (next.length) ex[field] = next; else delete ex[field];
-        touched = true;
-      }
-      if (!Object.keys(ex).length) delete c.excludedMeta;
-      if (touched) { comics++; changed = true; }
-    }
-    if (!changed) return false;
-    try { if (fs.existsSync(DATA_FILE)) fs.copyFileSync(DATA_FILE, DATA_FILE + '.excluded-compact.bak'); } catch (_) {}
-    console.log(`[IceDay] 已精简 ${comics} 部作品里 ${removed} 条重复的无效标签登记（全局清单已覆盖，原文件见 .excluded-compact.bak）`);
-    return true;
   }
 
   /** 立即落盘（唯一真正写磁盘的入口），并推进数据版本号使派生缓存失效。 */
@@ -292,8 +253,8 @@ class Store {
   }
 
   /**
-   * 单部作品过一遍无效标签库：命中就删。是否允许写回由全局 ignoredTags 决定
-   * （applyMetadata / 手工添加 / suggestTags 都会查它），不再逐部登记 excludedMeta。
+   * 单部作品过一遍无效标签库：命中就删，并把名称登记进它的 excludedMeta，
+   * 之后自动抓取（applyMetadata）也不会再写回来。
    * 批量重抓时每抓完一部就调一次，代价只和这部作品的字段有关，不必等收尾再全库扫一遍。
    * @returns {number} 实际删掉的条目数
    */
@@ -309,15 +270,18 @@ class Store {
     if (!byField.size) return 0;
     let removed = 0;
     for (const [field, keys] of byField) {
+      const ex = new Set([...(comic.excludedMeta?.[field] || []), ...keys]);
+      comic.excludedMeta = comic.excludedMeta || {};
       const arr = comic[field];
-      if (!Array.isArray(arr) || !arr.length) continue;
-      const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
-      if (!drop.length) continue;
-      comic[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
-      removed += drop.length;
-      // 全局无效标签由 ignoredTags 统一拦截（suggestTags / 手工添加 / 每次抓取都查它），
-      // 这里不再往每部作品重复登记 excludedMeta。excludedMeta 只保留「这一部手动删过的值」：
-      // 旧逻辑给全库每部作品各抄一份全局清单，25 万条、约 4.8MB，是 library.json 膨胀的主因。
+      if (Array.isArray(arr) && arr.length) {
+        const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
+        if (drop.length) {
+          comic[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
+          for (const x of drop) ex.add(String(x).trim());
+          removed += drop.length;
+        }
+      }
+      comic.excludedMeta[field] = [...ex];
     }
     if (byField.has('tags')) {
       const keys = byField.get('tags');
@@ -329,7 +293,7 @@ class Store {
   /**
    * 把一个标签加入无效标签库，并立刻从全库对应字段里清掉。
    * 匹配规则：同字段内 trim + 不区分大小写精确相等（不做包含匹配，避免误删正常标签）。
-   * 之后自动抓取不会再写回来（由 ignoredTags 拦截，不再逐部登记 excludedMeta）。
+   * 被清掉的写法会登记进该作品的 excludedMeta，之后自动抓取不会再写回来。
    * @returns {{comics:number, removed:number}} 受影响作品数 / 实际删掉的条目数
    */
   purgeIgnoredTag(field, name) {
@@ -338,13 +302,18 @@ class Store {
     if (!key) return { comics: 0, removed: 0 };
     let comics = 0, removed = 0;
     for (const c of this.data.comics) {
-      // 不逐部作品登记 excludedMeta：全局清单 ignoredTags 已经保证以后抓不回来，
-      // 逐部抄一份只会让数据文件随「作品数 × 无效标签数」膨胀。
+      // 先登记全局排除：即使当前这部作品没有该标签，将来自动抓取也不能把它写回来。
+      // 归一化后的 key 与 excludedMeta 的大小写无关比对天然兼容，解除时也会一起移除。
+      const ex = new Set([...(c.excludedMeta?.[field] || []), key]);
+      c.excludedMeta = c.excludedMeta || {};
+      c.excludedMeta[field] = [...ex];
       const arr = c[field];
       if (!Array.isArray(arr) || !arr.length) continue;
       const drop = arr.filter(x => String(x).trim().toLowerCase() === key);
       if (!drop.length) continue;
       c[field] = arr.filter(x => String(x).trim().toLowerCase() !== key);
+      for (const x of drop) ex.add(String(x).trim());
+      c.excludedMeta[field] = [...ex];
       comics++; removed += drop.length;
     }
     // 自建标签栏也不能再留着这个标签。
@@ -369,15 +338,19 @@ class Store {
     for (const c of this.data.comics) {
       let touched = false;
       for (const [field, keys] of byField) {
-        // 只删标签，不再全库登记排除（全局 ignoredTags 已覆盖，逐部登记纯属冗余）。
+        // 全库都登记排除：没命中过的作品以后抓取也不能写回无效标签。
+        const ex = new Set([...(c.excludedMeta?.[field] || []), ...keys]);
+        c.excludedMeta = c.excludedMeta || {};
         const arr = c[field];
         if (Array.isArray(arr) && arr.length) {
           const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
           if (drop.length) {
             c[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
+            for (const x of drop) ex.add(String(x).trim());
             removed += drop.length; touched = true;
           }
         }
+        c.excludedMeta[field] = [...ex];
       }
       if (touched) comics++;
     }
@@ -480,7 +453,7 @@ class Store {
       .slice(0, Math.max(1, Math.min(30, Number(limit) || 12)));
   }
 
-  /** 从无效标签库移除一条（只解除限制）；顺带清掉旧版残留的同名 excludedMeta 登记，下次抓取才能重新写回。 */
+  /** 从无效标签库移除一条（只解除限制）；同时撤销它当初写进 excludedMeta 的排除，下次抓取才能重新写回。 */
   releaseIgnoredTag(field, name) {
     const key = String(name || '').trim().toLowerCase();
     const before = this.ignoredTags.length;
