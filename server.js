@@ -47,7 +47,7 @@ function start(port = PORT) {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const actual = server.address().port;
-      console.log(`ChasteStorage v0.23 已启动: http://127.0.0.1:${actual}`);
+      console.log(`ChasteStorage v0.24 已启动: http://127.0.0.1:${actual}`);
       resolve({ port: actual, server });
     });
   });
