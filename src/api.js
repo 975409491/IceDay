@@ -95,7 +95,7 @@ async function handle(req, res, u) {
       folders: store.folders.map(f => ({ ...f, name: path.basename(f.path), count: store.comics.filter(c => inFolder(c, f.path)).length })),
       collections: collectionsPayload(),
       shelfTags: store.shelfTags, facets: store.facets(),
-      user: store.data.user, settings: store.settings,
+      user: store.data.user, settings: store.settings, readerThemes: store.data.readerThemes,
       stats: {
         comics: store.comics.length,
         pages: store.comics.reduce((s, c) => s + c.pageCount, 0),
@@ -107,6 +107,39 @@ async function handle(req, res, u) {
         rated: store.comics.filter(c => c.rating > 0).length
       }
     });
+  }
+
+  if (p === '/api/reader-themes' && method === 'GET') {
+    return sendJson(res, 200, { themes: store.data.readerThemes });
+  }
+  if (p === '/api/reader-themes' && method === 'POST') {
+    const name = String(body.name || '').trim();
+    const color = String(body.color || '').trim();
+    if (!name) return sendJson(res, 400, { error: '方案名称不能为空' });
+    if (!/^#[0-9a-f]{6}$/i.test(color)) return sendJson(res, 400, { error: '颜色格式不正确' });
+    let t = store.data.readerThemes.find(x => x.name.toLowerCase() === name.toLowerCase());
+    if (t) t.color = color;
+    else {
+      t = { id: idFrom('reader-theme:' + name + ':' + nowISO() + Math.random()), name, color, createdAt: nowISO() };
+      store.data.readerThemes.push(t);
+    }
+    store.save();
+    return sendJson(res, 200, { themes: store.data.readerThemes, theme: t });
+  }
+  if (p === '/api/reader-themes' && method === 'DELETE') {
+    const id = String(u.searchParams.get('id') || '');
+    const before = store.data.readerThemes.length;
+    store.data.readerThemes = store.data.readerThemes.filter(x => x.id !== id);
+    if (store.settings.readerThemeId === id) store.settings.readerThemeId = '';
+    if (store.data.readerThemes.length !== before) store.save();
+    return sendJson(res, 200, { themes: store.data.readerThemes });
+  }
+  if (p === '/api/reader-themes/apply' && method === 'POST') {
+    const t = store.data.readerThemes.find(x => x.id === String(body.id || ''));
+    if (!t) return sendJson(res, 404, { error: '方案不存在' });
+    Object.assign(store.settings, { readerBg: t.color, readerBgEnabled: true, readerThemeId: t.id });
+    store.save();
+    return sendJson(res, 200, { settings: store.settings, themes: store.data.readerThemes });
   }
 
   if (p === '/api/comics' && method === 'GET') {
