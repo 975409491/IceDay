@@ -12,6 +12,18 @@ const { recommend } = require('./recommend');
 
 const previewRoots = new Set();
 
+/** 整行对齐的页区间：每页只取完整的行，尾部不足一行的余数单独送到下一页。 */
+function alignedRanges(total, cols, limit) {
+  const rows = Math.max(1, Math.floor(limit / cols)), out = [];
+  let off = 0;
+  while (off < total) {
+    const remain = total - off;
+    const take = remain < cols ? remain : Math.min(rows, Math.floor(remain / cols)) * cols;
+    out.push([off, off + take]); off += take;
+  }
+  return out.length ? out : [[0, 0]];
+}
+
 /** 作品是否属于某个书库根目录。 */
 function collectionsPayload() {
   return store.collections.map(c => ({ ...c, count: store.comics.filter(x => x.favorite && (x.collectionId || 'default') === c.id).length }));
@@ -161,12 +173,16 @@ async function handle(req, res, u) {
     const rawPage = u.searchParams.get('page');
     if (rawPage === null) return sendJson(res, 200, { total, items: list.map(c => publicComic(c)) });
     const limit = Math.max(1, Math.min(500, Number(u.searchParams.get('limit')) || 100));
-    const pages = Math.max(1, Math.ceil(total / limit));
+    const rawCols = u.searchParams.get('cols');
+    const cols = rawCols === null ? 0 : Math.max(1, Math.min(limit, Number(rawCols) || 0));
+    const ranges = cols ? alignedRanges(total, cols, limit) : null;
+    const pages = ranges ? ranges.length : Math.max(1, Math.ceil(total / limit));
     const nPage = Number(rawPage);
     const page = Math.max(1, Math.min(Number.isFinite(nPage) ? Math.floor(nPage) || 1 : 1, pages));
+    const [from, to] = ranges ? ranges[page - 1] : [(page - 1) * limit, page * limit];
     return sendJson(res, 200, {
       total, page, pages, limit,
-      items: list.slice((page - 1) * limit, page * limit).map(c => publicComic(c))
+      items: list.slice(from, to).map(c => publicComic(c))
     });
   }
 
