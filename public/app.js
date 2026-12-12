@@ -1,4 +1,4 @@
-/* ChasteStorage v0.22 — 原生前端 */
+/* ChasteStorage v0.23 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -25,12 +25,13 @@ const ic = {
   fav: '<svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>',
   user: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>',
-  folder: '<svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>'
+  folder: '<svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg>',
+  bookmark: '<svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>'
 };
 
 const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added', folderPath: '', collectionId: '',
-  boot: null, home: null, comics: [], total: 0, detail: null, profile: null, recycle: null,
+  boot: null, home: null, comics: [], total: 0, detail: null, profile: null, recycle: null, bookmarks: null,
   showAllTags: false, sidebar: false, expanded: { library: true, favorites: true },
   selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
   moveTarget: 'default'
@@ -46,7 +47,7 @@ async function bootstrap() {
 }
 function applyHash() {
   const [v, arg] = location.hash.replace(/^#/, '').split('/');
-  if (!['home', 'library', 'favorites', 'profile', 'settings', 'tag', 'detail', 'recycle', 'folder', 'collection'].includes(v)) return;
+  if (!['home', 'library', 'favorites', 'bookmarks', 'profile', 'settings', 'tag', 'detail', 'recycle', 'folder', 'collection'].includes(v)) return;
   Object.assign(state, { view: v, comicId: '', tag: '', folderPath: '', collectionId: '' });
   if (v === 'tag') state.tag = decodeURIComponent(arg || '');
   if (v === 'detail') state.comicId = arg || '';
@@ -84,7 +85,8 @@ function renderNav() {
   $('#navMain').innerHTML =
     big('home', '首页', ic.home, '') +
     big('library', '本地库', ic.lib, b.stats.comics || 0) + subs('library', folderItems) +
-    big('favorites', '收藏夹', ic.fav, b.stats.favorites || 0, '<button class="nav-plus" data-addcollection title="新建收藏夹">+</button>') + subs('favorites', collItems);
+    big('favorites', '收藏夹', ic.fav, b.stats.favorites || 0, '<button class="nav-plus" data-addcollection title="新建收藏夹">+</button>') + subs('favorites', collItems) +
+    big('bookmarks', '书签', ic.bookmark, b.stats.bookmarks || 0);
   const recycleCount = b.stats.recycleCount ?? b.stats.lost ?? 0;
   $('#recycleSlot').innerHTML = `<button class="nav-item" data-view="recycle">${ic.trash}<span>回收站</span>${recycleCount ? `<span class="badge">${recycleCount}</span>` : ''}</button>`;
   document.querySelectorAll('.nav-item[data-view]').forEach(el => el.classList.toggle('active', el.dataset.view === state.view));
@@ -116,10 +118,11 @@ async function render() {
   const content = $('#content');
   if (v !== 'settings' && hotkeyCapture) hotkeyCapture = false; // 离开设置页取消录入
   if (v !== 'reader') closeReader();
-  if (v === 'recycle' && state.selectMode) { state.selectMode = false; state.selected.clear(); }
+  if (['recycle', 'bookmarks'].includes(v) && state.selectMode) { state.selectMode = false; state.selected.clear(); }
   try {
     if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
     else if (v === 'recycle') { state.recycle = await api('/api/recycle'); content.innerHTML = viewRecycle(); }
+    else if (v === 'bookmarks') { state.bookmarks = await api('/api/bookmarks'); content.innerHTML = viewBookmarks(); }
     else if (v === 'detail') { state.detail = await api('/api/comics/' + encodeURIComponent(state.comicId)); content.innerHTML = viewDetail(); }
     else if (v === 'profile' || v === 'settings') {
       state.profile = await api('/api/profile');
@@ -220,6 +223,54 @@ function viewRecycle() {
       <span class="spacer"></span>
       <button class="btn small" id="restoreAll" ${r.items.some(x => !x.orphan) ? '' : 'disabled'}>全部还原</button>
       <button class="btn small danger-solid" id="emptyRecycle" ${r.count ? '' : 'disabled'}>清空回收站</button></div>${body}`;
+}
+function viewBookmarks() {
+  const items = state.bookmarks?.items || [];
+  const comics = new Set(items.map(x => x.comicId)).size;
+  const rows = items.map(b => {
+    const c = b.comic;
+    const thumb = c?.coverUrl ? `<img src="${c.coverUrl}" alt="">` : `<div class="bm-none">${c?.lost ? '关联漫画<br>已失联' : '无封面'}</div>`;
+    const title = c ? esc(c.title) : '作品记录已移除';
+    return `<div class="bm-row"><div class="bm-thumb">${thumb}</div>
+      <div class="bm-info"><div class="bm-title">${title}<span class="bm-page-badge">第 ${b.page + 1} 页</span></div>
+        <div class="bm-reason ${b.reason ? '' : 'none'}">${b.reason ? esc(b.reason) : '未填写原因'}</div>
+        <div class="bm-meta">${esc((b.createdAt || '').slice(0, 10))}${b.updatedAt ? ' · 编辑于 ' + esc(b.updatedAt.slice(0, 10)) : ''}${c ? ' · 共 ' + c.pageCount + ' 页' : ''}</div>
+        ${c?.lost ? '<div class="bm-lost">关联漫画已失联，可在回收站还原后继续阅读</div>' : ''}</div>
+      <button class="btn small primary" data-bmread="${esc(b.id)}" ${!c || c.lost ? 'disabled' : ''}>阅读</button>
+      <button class="btn small" data-bmedit="${esc(b.id)}">编辑原因</button>
+      <button class="btn small danger" data-bmdel="${esc(b.id)}">删除</button></div>`;
+  }).join('');
+  const body = items.length ? `<div class="bookmark-list">${rows}</div>`
+    : '<div class="empty"><span class="big">◫</span>还没有书签<br>阅读时点顶栏「书签」，可为当前页添加书签并写下原因</div>';
+  return `<div class="page-head"><h1>书签</h1><span class="sub">${items.length} 个书签 · ${comics} 部作品</span></div>
+    <div class="hint" style="margin:0 0 14px">点「阅读」会直接跳到对应页；书签只记录页码与原因，不会改动漫画文件。</div>${body}`;
+}
+function openBookmark(id) {
+  const b = (state.bookmarks?.items || []).find(x => x.id === id);
+  if (!b) return;
+  if (!b.comic || b.comic.lost) return toast('关联漫画已失联，无法跳转');
+  return openReader(b.comicId, b.page).catch(e => toast(e.message));
+}
+function editBookmarkReason(id) {
+  const b = (state.bookmarks?.items || []).find(x => x.id === id);
+  if (!b) return;
+  modal('编辑书签原因', `<div class="hint" style="margin:0 0 10px">${esc(b.comic?.title || '作品记录已移除')} · 第 ${b.page + 1} 页</div>
+    <div class="bm-form"><label>做书签的原因</label><textarea id="bmEditReason">${esc(b.reason || '')}</textarea></div>`,
+    `<span class="spacer"></span><button class="btn small" data-close>取消</button><button class="btn primary small" id="bmEditOk">保存</button>`, true);
+  $('#bmEditOk').onclick = async () => {
+    try {
+      const r = await api('/api/bookmarks', { method: 'POST', body: { id, reason: $('#bmEditReason').value.trim() } });
+      closeModal(); refreshBookmarks(r.items); toast('书签原因已更新');
+    } catch (e) { toast(e.message); }
+  };
+}
+async function deleteBookmark(id) {
+  const yes = await askConfirm('删除书签', '<div style="font-size:13px;color:#666;line-height:1.9">删除后不可恢复，作品与漫画文件不受影响。</div>', '删除书签');
+  if (!yes) return;
+  try {
+    const r = await api('/api/bookmarks?id=' + encodeURIComponent(id), { method: 'DELETE' });
+    refreshBookmarks(r.items); toast('书签已删除');
+  } catch (e) { toast(e.message); }
 }
 function viewProfile() {
   const p = state.profile;
@@ -873,7 +924,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.22 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.23 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -991,7 +1042,7 @@ async function openReader(id, page = 0) {
   reader = { comic: c, index: 0 };
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
-    <span class="rspacer"></span><span id="rCount"></span><button id="rHabit">习惯</button><button id="rAuto" title="${esc(currentHotkey() ? '自动阅读快捷键：' + hotkeyLabel(currentHotkey()) : '可在设置里配置自动阅读快捷键')}">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
+    <span class="rspacer"></span><span id="rCount"></span><button id="rBookmark" title="为当前页添加书签">书签</button><button id="rHabit">习惯</button><button id="rAuto" title="${esc(currentHotkey() ? '自动阅读快捷键：' + hotkeyLabel(currentHotkey()) : '可在设置里配置自动阅读快捷键')}">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
     <div class="reader-stage" id="rStage"></div>
     <div class="reader-foot"><span id="rFootHint"></span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
   $('#rBack').onclick = closeReader;
@@ -1066,6 +1117,67 @@ function openReaderBgMenu(btn) {
     (themes.length ? '' : '<button style="color:#888" disabled>暂无保存的方案</button>');
   placeReaderMenu(m, btn);
 }
+/* ---------------- 书签 ---------------- */
+/** 当前屏幕显示的页码范围（双页习惯下为一组）。 */
+function readerPageRange() {
+  const step = habitStep(), last = reader.comic.pageUrls.length - 1;
+  return [reader.index, Math.min(reader.index + step - 1, last)];
+}
+function bookmarksForReader() {
+  if (!reader) return [];
+  const [a, b] = readerPageRange();
+  return (state.boot?.bookmarks || []).filter(x => x.comicId === reader.comic.id && x.page >= a && x.page <= b);
+}
+function updateBookmarkBtn() {
+  const b = $('#rBookmark'); if (!b || !reader) return;
+  const list = bookmarksForReader();
+  b.classList.toggle('active', !!list.length);
+  b.textContent = list.length ? '书签 ✓' : '书签';
+  b.title = list.length ? '书签原因：' + (list[0].reason || '未填写') : '为当前页添加书签';
+}
+/** 书签变更后同步导航计数、阅读器按钮与书签页。 */
+function refreshBookmarks(items) {
+  if (items) state.boot.bookmarks = items;
+  state.boot.stats.bookmarks = (state.boot.bookmarks || []).length;
+  renderNav(); updateBookmarkBtn();
+  if (state.view === 'bookmarks') render();
+}
+function openBookmarkModal() {
+  if (!reader) return;
+  const [a, b] = readerPageRange();
+  const pages = []; for (let i = a; i <= b; i++) pages.push(i);
+  const existing = bookmarksForReader();
+  const find = p => existing.find(x => x.page === p);
+  let sel = existing.length ? existing[0].page : a;
+  modal('书签', `<div class="hint" style="margin:0 0 10px">作品：${esc(reader.comic.title)}</div>
+    <div class="bm-pages">${pages.map(p => `<button class="bm-page" data-bmpage="${p}">第 ${p + 1} 页${find(p) ? ' · 已有书签' : ''}</button>`).join('')}</div>
+    <div class="bm-form"><label>做书签的原因</label><textarea id="bmReason" placeholder="例如：这一页的分镜很棒…"></textarea></div>`,
+    `<button class="btn danger small" id="bmRemove">移除书签</button><span class="spacer"></span>
+     <button class="btn small" data-close>取消</button><button class="btn primary small" id="bmSave">添加书签</button>`, true);
+  const sync = () => {
+    document.querySelectorAll('.bm-page').forEach(el => el.classList.toggle('active', Number(el.dataset.bmpage) === sel));
+    const b = find(sel);
+    $('#bmReason').value = b?.reason || '';
+    $('#bmRemove').disabled = !b;
+    $('#bmSave').textContent = b ? '保存修改' : '添加书签';
+  };
+  document.querySelectorAll('.bm-page').forEach(el => el.onclick = () => { sel = Number(el.dataset.bmpage); sync(); });
+  $('#bmSave').onclick = async () => {
+    try {
+      const r = await api('/api/bookmarks', { method: 'POST', body: { comicId: reader.comic.id, page: sel, reason: $('#bmReason').value.trim() } });
+      closeModal(); refreshBookmarks(r.items);
+      toast(find(sel) ? '书签原因已更新' : `已在第 ${sel + 1} 页添加书签`);
+    } catch (e) { toast(e.message); }
+  };
+  $('#bmRemove').onclick = async () => {
+    const b = find(sel); if (!b) return;
+    try {
+      const r = await api('/api/bookmarks?id=' + encodeURIComponent(b.id), { method: 'DELETE' });
+      closeModal(); refreshBookmarks(r.items); toast('书签已移除');
+    } catch (e) { toast(e.message); }
+  };
+  sync();
+}
 function show(i, fromAuto = false) {
   if (!reader) return;
   const urls = reader.comic.pageUrls, h = habit(), step = h.pages;
@@ -1081,6 +1193,7 @@ function show(i, fromAuto = false) {
   for (let k = reader.index + step; k < Math.min(urls.length, reader.index + step * 2); k++) { const x = new Image(); x.src = urls[k]; }
   for (let k = Math.max(0, reader.index - step); k < reader.index; k++) { const x = new Image(); x.src = urls[k]; }
   api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page: reader.index } }).catch(() => {});
+  updateBookmarkBtn();
   if (!fromAuto) interruptAutoRead();
 }
 function flip(d) { if (reader) show(reader.index + d * habitStep()); }
@@ -1107,7 +1220,7 @@ document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
   if (t.closest('.reader-menu') && !t.closest('button')) return;
-  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme]');
+  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
@@ -1132,6 +1245,9 @@ document.addEventListener('click', async e => {
   if (d.collection) { state.expanded.favorites = true; return go('collection', { collectionId: d.collection }); }
   if (d.back) return go('library');
   if (d.read) return openReader(d.read).catch(x => toast(x.message));
+  if (d.bmread) return openBookmark(d.bmread);
+  if (d.bmedit) return editBookmarkReason(d.bmedit);
+  if (d.bmdel) return deleteBookmark(d.bmdel);
   if (d.preset) return setReaderColor(d.preset);
   if (d.deltheme) {
     const r = await api('/api/reader-themes?id=' + encodeURIComponent(d.deltheme), { method: 'DELETE' });
@@ -1149,6 +1265,7 @@ document.addEventListener('click', async e => {
       return toast('方案「' + name + '」已保存');
     } catch (err) { return toast(err.message); }
   }
+  if (btn.id === 'rBookmark') return openBookmarkModal();
   if (btn.id === 'rHabit') return openReaderHabitMenu(btn);
   if (d.habitpages) return applyComicHabit(habitIdFrom(d.habitpages, habit().direction));
   if (d.habitdir) return applyComicHabit(habitIdFrom(String(habit().pages), d.habitdir));
@@ -1282,6 +1399,10 @@ $('#searchInput').addEventListener('input', e => {
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target instanceof Element && e.target.id === 'rAutoCustom') {
     e.preventDefault(); return setAutoInterval(e.target.value, $('#rAuto'));
+  }
+  if (!$('#overlay').hidden) { // 书签等弹窗打开时不响应阅读器快捷键
+    if (e.key === 'Escape') { closeModal(); closeMenus(); }
+    return;
   }
   if (reader) {
     if (e.target instanceof Element && e.target.closest('input')) return;
