@@ -146,6 +146,7 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .btn.primary:hover{background:#f06d05}
 .btn.ghost-active{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
 .btn.small{padding:5px 10px;font-size:12px}
+.btn.capturing{box-shadow:0 0 0 3px rgba(255,140,60,.28)}
 .btn.danger{color:#d9534f}
 .btn.danger:hover{border-color:#d9534f;color:#d9534f;background:#fff5f5}
 .btn.danger-solid{background:#d9534f;border-color:#d9534f;color:#fff}
