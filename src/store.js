@@ -9,22 +9,30 @@ const { DEFAULT_HABIT_ID, HABIT_IDS } = require('./habits');
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DATA_FILE = path.join(DATA_DIR, 'library.json');
 
+/** 参与「无效标签库」的元数据字段：只在这四类里按字段精确匹配，不跨字段乱删。 */
+const META_FIELDS = ['tags', 'authors', 'characters', 'works'];
+
 const DEFAULT = () => ({
   version: 1,
   comics: [],
   folders: [],       // 已添加的书库根目录
   collections: [{ id: 'default', name: '默认收藏夹', builtin: true }], // 收藏夹（default 为内置）
   shelfTags: [],     // 左栏用户自建的筛选标签
+  ignoredTags: [],   // 无效标签库：[{ field, name, createdAt }]，添加后立刻从全库对应字段里清除
   readerThemes: [],  // 保存的阅读背景方案
   bookmarks: [],     // 书签：{ id, comicId, page, reason, createdAt, updatedAt }
   user: { name: '本地用户', avatar: '' },
-  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
+  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8, historyLimit: 50,
     readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5,
     autoReadHotkey: 'Ctrl+Shift+KeyA', defaultHabitId: DEFAULT_HABIT_ID, bookMode: false,
     // 通用快捷键面板（hotkeyAutoRead 故意不设默认值：老数据靠 autoReadHotkey 兼容，
     // 字段不存在与用户主动清除成空串是两种不同状态，见 actionKey()）。
     hotkeyImportMeta: 'Ctrl+Shift+KeyV', hotkeyFetchMeta: 'Ctrl+Shift+KeyF',
-    hotkeyFullscreen: 'F11', hotkeyBack: 'Alt+ArrowLeft' },
+    hotkeyFullscreen: 'F11', hotkeyBack: 'Alt+ArrowLeft',
+    // 抓取相关开关：browserFetch=直连被反爬拦住时借抓取窗口。
+    // 禁漫账号：填了就以登录态抓取（登录后能看到未登录隐藏的标签/人物/原作），
+    // 密码只留在本地 library.json，不下发前端（见 api.js 的 publicSettings）。
+    browserFetch: true, jmUser: '', jmPass: '' },
   createdAt: nowISO()
 });
 
@@ -111,10 +119,13 @@ class Store {
     } catch (_) {}
   }
 
-  /** 旧版本把文件夹名括号内容当标签；清掉本地来源的这类伪标签，手工/在线来源不动。 */
+  /** 旧版本把文件夹名括号内容当标签；清掉本地来源的这类伪标签，手工/在线来源不动。
+   *  保护：有 metaFetchedAt（明确抓取过）或 metaSource=online 的记录，标签是真实抓取结果，
+   *  即使来源字段被扫描降级成 local 也绝不清空——否则一次刷新就会把全库标签抹掉。 */
   normalizeLocalTags() {
     let changed = false;
     for (const c of this.data.comics || []) {
+      if (c.metaFetchedAt || c.metaSource === 'online' || c.metaSource === 'manual' || c.metaSource === 'bundle') continue;
       if ((!c.metaSource || c.metaSource === 'local') && Array.isArray(c.tags) && c.tags.length) {
         c.tags = []; changed = true;
       }
@@ -130,6 +141,10 @@ class Store {
       if (!HABIT_IDS.has(d.settings.defaultHabitId)) d.settings.defaultHabitId = DEFAULT_HABIT_ID;
       if (!Array.isArray(d.readerThemes)) d.readerThemes = [];
       if (!Array.isArray(d.bookmarks)) d.bookmarks = [];
+      // 无效标签库：只保留合法字段名，防止旧数据/手改把清理逻辑带偏。
+      d.ignoredTags = (Array.isArray(d.ignoredTags) ? d.ignoredTags : [])
+        .filter(t => t && META_FIELDS.includes(t.field) && String(t.name || '').trim())
+        .map(t => ({ field: t.field, name: String(t.name).trim(), createdAt: t.createdAt || nowISO() }));
       return d;
     } catch (_) {
       return DEFAULT();
@@ -171,7 +186,21 @@ class Store {
   get bookmarks() { return this.data.bookmarks; }
   get settings() { return this.data.settings; }
 
-  comic(id) { return this.data.comics.find(c => c.id === id); }
+  /**
+   * 按 id 取作品。列表/合集并集/批量抓取里这是最高频的查找（单次搜索可达数千次），
+   * 线性 find 会让耗时随库规模线性增长。这里用惰性 Map 索引：数组被整体替换（filter 赋值）
+   * 或长度变化（push/splice）时自动重建，其余情况直接命中。元素字段被原地修改不影响索引
+   * （索引存的是对象引用，改的是同一对象）。
+   */
+  comic(id) {
+    const arr = this.data.comics;
+    if (!this._idIndex || this._idIndexArr !== arr || this._idIndexLen !== arr.length) {
+      const m = new Map();
+      for (const c of arr) if (!m.has(c.id)) m.set(c.id, c);
+      this._idIndex = m; this._idIndexArr = arr; this._idIndexLen = arr.length;
+    }
+    return this._idIndex.get(id);
+  }
 
   /**
    * 合集的标签/作者/登场人物/作品全部继承自它包含的每一部作品（并集，去重保序）。
@@ -193,15 +222,255 @@ class Store {
       }
       out[k] = arr;
     }
+    // 合集自动带「合集」标签：标签云、详情标签栏、标签筛选都能一次找出所有合集。
+    // 只在读时派生，不写回磁盘——成员增删后仍由并集实时维护。
+    if (!(out.tags || []).some(t => String(t).trim().toLowerCase() === '合集')) {
+      out.tags = ['合集', ...(out.tags || [])];
+    }
     return out;
   }
 
   upsertComic(comic) {
     const i = this.data.comics.findIndex(c => c.id === comic.id);
-    if (i >= 0) this.data.comics[i] = Object.assign({}, this.data.comics[i], comic);
+    if (i >= 0) { this.data.comics[i] = Object.assign({}, this.data.comics[i], comic); this._idIndex = null; }
     else this.data.comics.push(comic);
     this.save();
     return this.comic(comic.id);
+  }
+
+  get ignoredTags() { return this.data.ignoredTags || []; }
+
+  /** 无效标签按字段精确匹配（去空格、忽略大小写）。 */
+  isIgnoredTag(field, name) {
+    const key = String(name == null ? '' : name).trim().toLowerCase();
+    if (!key) return false;
+    return this.ignoredTags.some(t => t.field === field && String(t.name == null ? '' : t.name).trim().toLowerCase() === key);
+  }
+
+  /** 过滤掉某字段里的无效标签，保留原写法；不修改传入数组。 */
+  stripIgnored(field, values) {
+    return (Array.isArray(values) ? values : []).filter(v => !this.isIgnoredTag(field, v));
+  }
+
+  /**
+   * 单部作品过一遍无效标签库：命中就删，并把名称登记进它的 excludedMeta，
+   * 之后自动抓取（applyMetadata）也不会再写回来。
+   * 批量重抓时每抓完一部就调一次，代价只和这部作品的字段有关，不必等收尾再全库扫一遍。
+   * @returns {number} 实际删掉的条目数
+   */
+  stripIgnoredFrom(comic) {
+    if (!comic) return 0;
+    const byField = new Map();
+    for (const t of this.ignoredTags) {
+      const key = String(t.name || '').trim().toLowerCase();
+      if (!META_FIELDS.includes(t.field) || !key) continue;
+      if (!byField.has(t.field)) byField.set(t.field, new Set());
+      byField.get(t.field).add(key);
+    }
+    if (!byField.size) return 0;
+    let removed = 0;
+    for (const [field, keys] of byField) {
+      const ex = new Set([...(comic.excludedMeta?.[field] || []), ...keys]);
+      comic.excludedMeta = comic.excludedMeta || {};
+      const arr = comic[field];
+      if (Array.isArray(arr) && arr.length) {
+        const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
+        if (drop.length) {
+          comic[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
+          for (const x of drop) ex.add(String(x).trim());
+          removed += drop.length;
+        }
+      }
+      comic.excludedMeta[field] = [...ex];
+    }
+    if (byField.has('tags')) {
+      const keys = byField.get('tags');
+      this.data.shelfTags = (this.data.shelfTags || []).filter(t => !keys.has(String(t).trim().toLowerCase()));
+    }
+    return removed;
+  }
+
+  /**
+   * 把一个标签加入无效标签库，并立刻从全库对应字段里清掉。
+   * 匹配规则：同字段内 trim + 不区分大小写精确相等（不做包含匹配，避免误删正常标签）。
+   * 被清掉的写法会登记进该作品的 excludedMeta，之后自动抓取不会再写回来。
+   * @returns {{comics:number, removed:number}} 受影响作品数 / 实际删掉的条目数
+   */
+  purgeIgnoredTag(field, name) {
+    if (!META_FIELDS.includes(field)) return { comics: 0, removed: 0 };
+    const key = String(name || '').trim().toLowerCase();
+    if (!key) return { comics: 0, removed: 0 };
+    let comics = 0, removed = 0;
+    for (const c of this.data.comics) {
+      // 先登记全局排除：即使当前这部作品没有该标签，将来自动抓取也不能把它写回来。
+      // 归一化后的 key 与 excludedMeta 的大小写无关比对天然兼容，解除时也会一起移除。
+      const ex = new Set([...(c.excludedMeta?.[field] || []), key]);
+      c.excludedMeta = c.excludedMeta || {};
+      c.excludedMeta[field] = [...ex];
+      const arr = c[field];
+      if (!Array.isArray(arr) || !arr.length) continue;
+      const drop = arr.filter(x => String(x).trim().toLowerCase() === key);
+      if (!drop.length) continue;
+      c[field] = arr.filter(x => String(x).trim().toLowerCase() !== key);
+      for (const x of drop) ex.add(String(x).trim());
+      c.excludedMeta[field] = [...ex];
+      comics++; removed += drop.length;
+    }
+    // 自建标签栏也不能再留着这个标签。
+    if (field === 'tags') {
+      this.data.shelfTags = (this.data.shelfTags || []).filter(t => String(t).trim().toLowerCase() !== key);
+    }
+    return { comics, removed };
+  }
+
+  /** 按当前无效标签库把全库重新扫一遍（添加新书库 / 批量抓取后调用，保证不留残渣）。
+   *  单次遍历同时处理所有黑名单条目：按字段归组后逐部比对，避免「每条黑名单扫一遍全库」。 */
+  purgeIgnoredAll() {
+    const byField = new Map();
+    for (const t of this.ignoredTags) {
+      const key = String(t.name || '').trim().toLowerCase();
+      if (!META_FIELDS.includes(t.field) || !key) continue;
+      if (!byField.has(t.field)) byField.set(t.field, new Set());
+      byField.get(t.field).add(key);
+    }
+    if (!byField.size) return { comics: 0, removed: 0 };
+    let comics = 0, removed = 0;
+    for (const c of this.data.comics) {
+      let touched = false;
+      for (const [field, keys] of byField) {
+        // 全库都登记排除：没命中过的作品以后抓取也不能写回无效标签。
+        const ex = new Set([...(c.excludedMeta?.[field] || []), ...keys]);
+        c.excludedMeta = c.excludedMeta || {};
+        const arr = c[field];
+        if (Array.isArray(arr) && arr.length) {
+          const drop = arr.filter(x => keys.has(String(x).trim().toLowerCase()));
+          if (drop.length) {
+            c[field] = arr.filter(x => !keys.has(String(x).trim().toLowerCase()));
+            for (const x of drop) ex.add(String(x).trim());
+            removed += drop.length; touched = true;
+          }
+        }
+        c.excludedMeta[field] = [...ex];
+      }
+      if (touched) comics++;
+    }
+    if (byField.has('tags')) {
+      const keys = byField.get('tags');
+      this.data.shelfTags = (this.data.shelfTags || []).filter(t => !keys.has(String(t).trim().toLowerCase()));
+    }
+    return { comics, removed };
+  }
+
+  /**
+   * 一键改名：把指定字段里命中 from 列表的标签统一改成 to，并在每部作品内按「不区分大小写」去重。
+   * 去重时保留 to 的写法：例如作品有 NTR、NTR哈哈，把 NTR哈哈 改成 NTR，最终只剩一个 NTR。
+   * 只处理真正含源标签的作品，不含的作品一律不碰。
+   * @returns {{comics:number, renamed:number, deduped:number}} 受影响作品数 / 改名条目数 / 去重条数
+   */
+  renameTag(field, fromNames, toName) {
+    if (!META_FIELDS.includes(field)) return { comics: 0, renamed: 0, deduped: 0 };
+    const to = String(toName || '').trim();
+    const toKey = to.toLowerCase();
+    if (!to) return { comics: 0, renamed: 0, deduped: 0 };
+    const fromKeys = new Set((Array.isArray(fromNames) ? fromNames : [fromNames])
+      .map(x => String(x || '').trim().toLowerCase()).filter(k => k && k !== toKey));
+    if (!fromKeys.size) return { comics: 0, renamed: 0, deduped: 0 };
+    let comics = 0, renamed = 0, deduped = 0;
+    for (const c of this.data.comics) {
+      const arr = c[field];
+      if (!Array.isArray(arr) || !arr.length) continue;
+      if (!arr.some(x => fromKeys.has(String(x).trim().toLowerCase()))) continue; // 没命中源标签就不碰这部
+      const out = [], seen = new Set();
+      for (const x of arr) {
+        const key = String(x).trim().toLowerCase();
+        if (fromKeys.has(key) || key === toKey) {
+          // 命中源标签 → 换成 to；本来就是 to（含大小写变体）→ 统一成 to 写法。两者都参与去重。
+          if (!seen.has(toKey)) { seen.add(toKey); out.push(to); }
+          if (fromKeys.has(key)) renamed++;
+        } else if (!seen.has(key)) {
+          seen.add(key); out.push(String(x).trim());
+        }
+      }
+      deduped += arr.length - out.length;
+      if (arr.length !== out.length || arr.some((x, i) => String(x).trim() !== out[i])) { c[field] = out; comics++; }
+    }
+    return { comics, renamed, deduped };
+  }
+
+  /**
+   * 相关标签推荐（协同过滤）：以本作「其它元字段」的值为线索，在全库找含有相同线索的作品，
+   * 把它们在该字段上的值作为候选。命中线索越多的作品贡献权重越高。
+   * 例：本作登场人物有 a 而原作为空 → 同样有人物 a 的作品原作多为 b → 推荐 b。
+   * 本字段已有的值、无效标签、本作手动删过的值都不再推荐。
+   * @returns {Array<{name:string, weight:number, count:number, via:string[]}>}
+   */
+  suggestTags(comicId, field, limit = 12) {
+    const FIELDS = ['tags', 'authors', 'characters', 'works'];
+    if (!FIELDS.includes(field)) return [];
+    const self = this.comic(comicId);
+    if (!self) return [];
+    // 线索：其它字段的值（同字段内去重），小写便于比对，保留原写法用于说明。
+    const clues = [];
+    for (const f of FIELDS) {
+      if (f === field) continue;
+      for (const v of (Array.isArray(self[f]) ? self[f] : [])) {
+        const label = String(v).trim(), key = label.toLowerCase();
+        if (!key) continue;
+        if (!clues.some(x => x.field === f && x.key === key)) clues.push({ field: f, key, label });
+      }
+    }
+    if (!clues.length) return [];
+    const own = new Set((Array.isArray(self[field]) ? self[field] : []).map(x => String(x).trim().toLowerCase()).filter(Boolean));
+    for (const t of this.ignoredTags) if (t.field === field) own.add(String(t.name).trim().toLowerCase());
+    for (const x of (self.excludedMeta?.[field] || [])) own.add(String(x).trim().toLowerCase());
+
+    const found = new Map();
+    for (const o of this.data.comics) {
+      if (o === self || o.id === self.id) continue;
+      const target = Array.isArray(o[field]) ? o[field] : [];
+      if (!target.length) continue;
+      const hit = [];
+      for (const clue of clues) {
+        const arr = Array.isArray(o[clue.field]) ? o[clue.field] : [];
+        if (arr.some(x => String(x).trim().toLowerCase() === clue.key)) hit.push(clue);
+      }
+      if (!hit.length) continue;
+      const once = new Set();
+      for (const v of target) {
+        const name = String(v).trim(), key = name.toLowerCase();
+        if (!key || own.has(key) || once.has(key)) continue;
+        once.add(key);
+        let e = found.get(key);
+        if (!e) { e = { name, weight: 0, count: 0, via: new Set() }; found.set(key, e); }
+        e.weight += hit.length;
+        e.count += 1;
+        for (const h of hit) e.via.add(h.label);
+      }
+    }
+    return [...found.values()]
+      .map(e => ({ name: e.name, weight: e.weight, count: e.count, via: [...e.via].slice(0, 3) }))
+      .sort((a, b) => b.weight - a.weight || b.count - a.count || String(a.name ?? '').localeCompare(String(b.name ?? '')))
+      .slice(0, Math.max(1, Math.min(30, Number(limit) || 12)));
+  }
+
+  /** 从无效标签库移除一条（只解除限制）；同时撤销它当初写进 excludedMeta 的排除，下次抓取才能重新写回。 */
+  releaseIgnoredTag(field, name) {
+    const key = String(name || '').trim().toLowerCase();
+    const before = this.ignoredTags.length;
+    this.data.ignoredTags = this.ignoredTags.filter(t => !(t.field === field && String(t.name).trim().toLowerCase() === key));
+    if (!META_FIELDS.includes(field) || !key) return before !== this.ignoredTags.length;
+    for (const c of this.data.comics) {
+      const ex = c.excludedMeta?.[field];
+      if (!Array.isArray(ex) || !ex.length) continue;
+      const next = ex.filter(x => String(x).trim().toLowerCase() !== key);
+      if (next.length === ex.length) continue;
+      if (next.length) c.excludedMeta[field] = next;
+      else {
+        delete c.excludedMeta[field];
+        if (!Object.keys(c.excludedMeta).length) delete c.excludedMeta;
+      }
+    }
+    return before !== this.ignoredTags.length;
   }
 
   /** 删除合集/作品后的自愈：
@@ -393,6 +662,7 @@ class Store {
   }
 
   addShelfTag(tag) {
+    if (this.isIgnoredTag('tags', tag)) return;
     if (!this.data.shelfTags.some(t => t.toLowerCase() === tag.toLowerCase())) {
       this.data.shelfTags.push(tag);
       this.save();
@@ -404,21 +674,29 @@ class Store {
     this.save();
   }
 
-  /** All distinct tags & authors collected from comic metadata（按版本号缓存，数据不变则直接复用）。 */
+  /** 四类元数据的去重视图（按版本号缓存）：分类标签 / 作者 / 登场人物 / 原作。
+   *  标签库按字段切换时用；无效标签在任何字段都不进入候选。 */
   facets() {
     if (this._facetsCache && this._facetsRev === this._rev) return this._facetsCache;
-    const tags = new Map();
-    const authors = new Map();
+    const buckets = { tags: new Map(), authors: new Map(), characters: new Map(), works: new Map() };
     for (const c of this.data.comics) {
-      if (c.lost || c.inBundleId) continue; // 失联/合集成员不计入统计（合集本身算一部）
+      if (c.lost || c.inBundleId || c.inFailed) continue; // 失联/合集成员/失败件不计入标签云
       // 合集的标签是成员并集，标签云与筛选要按继承后的结果计数。
       const cc = this.withBundleTags(c);
-      for (const t of cc.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
-      for (const a of cc.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
+      for (const field of Object.keys(buckets)) {
+        for (const v of cc[field] || []) {
+          if (this.isIgnoredTag(field, v)) continue;
+          const map = buckets[field];
+          map.set(v, (map.get(v) || 0) + 1);
+        }
+      }
     }
+    const sorted = map => [...map.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || String(a.name ?? '').localeCompare(String(b.name ?? '')));
     this._facetsCache = {
-      tags: [...tags.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
-      authors: [...authors.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      tags: sorted(buckets.tags), authors: sorted(buckets.authors),
+      characters: sorted(buckets.characters), works: sorted(buckets.works)
     };
     this._facetsRev = this._rev;
     return this._facetsCache;
@@ -433,6 +711,7 @@ class Store {
       // 有 recycledPath 的是真回收站条目，不算失联（回收站数量由 listRecycle 单独提供）。
       if (c.lost) { if (!c.recycledPath) lost++; continue; }
       if (c.inBundleId) continue; // 合集成员已整合成一部，不重复计入作品/页数/收藏/评分
+      if (c.inFailed) continue;   // 抓取失败件只挂在失败栏，不算书库里的可见作品
       comics++;
       pages += c.pageCount || 0;
       if (c.favorite) favorites++;
