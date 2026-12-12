@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { nowISO, idFrom } = require('./util');
-const { parseFolderName } = require('./scanner');
+const { parseFolderName, repairTitle } = require('./scanner');
 const { DEFAULT_HABIT_ID, HABIT_IDS } = require('./habits');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -20,7 +20,11 @@ const DEFAULT = () => ({
   user: { name: '本地用户', avatar: '' },
   settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
     readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5,
-    autoReadHotkey: 'Ctrl+Shift+KeyA', defaultHabitId: DEFAULT_HABIT_ID },
+    autoReadHotkey: 'Ctrl+Shift+KeyA', defaultHabitId: DEFAULT_HABIT_ID, bookMode: false,
+    // 通用快捷键面板（hotkeyAutoRead 故意不设默认值：老数据靠 autoReadHotkey 兼容，
+    // 字段不存在与用户主动清除成空串是两种不同状态，见 actionKey()）。
+    hotkeyImportMeta: 'Ctrl+Shift+KeyV', hotkeyFetchMeta: 'Ctrl+Shift+KeyF',
+    hotkeyFullscreen: 'F11', hotkeyBack: 'Alt+ArrowLeft' },
   createdAt: nowISO()
 });
 
@@ -63,19 +67,48 @@ class Store {
   }
 
   /**
-   * 旧版会把「_禁漫号」并进作品名（如「ハメられたがり 5_1496080」）。
-   * 启动时按新约定重解析文件夹名，只修复这类记录，不动手工改过的书名或评分、书评等数据。
+   * 修复旧版抓取/扫描时写进书名的括号标签和禁漫号（如
+   * 「ESTEST个人汉化 C104 超斬開 TER 作品名 オリジナル DL版」）。
+   * 只删除能从文件夹名括号里证实的标签，不动手工改过的书名、评分与书评。
    */
   normalizeTitles() {
     let changed = false;
+    const rows = [];
     for (const c of this.data.comics || []) {
       if (!c.folderName || c.metaSource === 'manual' || typeof c.title !== 'string') continue;
+      const oldTitle = c.title, oldCode = c.code || '';
       const meta = parseFolderName(c.folderName);
-      if (!meta.code || !c.title.includes('_' + meta.code)) continue;
-      if (c.title !== meta.title) { c.title = meta.title; changed = true; }
-      if (c.code !== meta.code) { c.code = meta.code; changed = true; }
+      const fixed = repairTitle(c.title, c.folderName);
+      if (fixed && fixed !== c.title) { c.title = fixed; changed = true; }
+      // 旧版把标题末尾的英文误当编号（Belfast1241322 → FAST1241322），一并纠正。
+      if (meta.code && oldCode !== meta.code && /^[A-Za-z]{1,4}[-_]?\d{4,9}$/.test(oldCode) && /^\d+$/.test(meta.code)) {
+        c.code = meta.code; changed = true;
+      }
+      if (c.title !== oldTitle) rows.push(`${oldTitle} → ${c.title}`);
+      else if (c.code !== oldCode) rows.push(`[禁漫号] ${oldCode} → ${c.code}（${c.title}）`);
+    }
+    if (changed) {
+      this.writeTitleRepairReport(rows);
+      console.log(`[IceDay] 已按命名规则校正 ${rows.length} 个作品名，清单见 data/作品名校正清单.txt`);
     }
     return changed;
+  }
+
+  /** 校正前留一份 JSON 备份，并把改动清单写到 data/作品名校正清单.txt。 */
+  writeTitleRepairReport(rows) {
+    try {
+      fs.copyFileSync(DATA_FILE, DATA_FILE + '.titlefix.bak');
+    } catch (_) {}
+    try {
+      const text = [
+        'IceDay 作品名校正清单',
+        '生成时间：' + nowISO(),
+        `本次校正 ${rows.length} 项。规则：括号内容一律视为标签；括号外文本为作品名；末尾数字为禁漫号。`,
+        '',
+        ...rows
+      ].join('\r\n');
+      fs.writeFileSync(path.join(DATA_DIR, '作品名校正清单.txt'), text, 'utf8');
+    } catch (_) {}
   }
 
   /** 旧版本把文件夹名括号内容当标签；清掉本地来源的这类伪标签，手工/在线来源不动。 */
@@ -140,6 +173,29 @@ class Store {
 
   comic(id) { return this.data.comics.find(c => c.id === id); }
 
+  /**
+   * 合集的标签/作者/登场人物/作品全部继承自它包含的每一部作品（并集，去重保序）。
+   * 读时派生：成员的元数据后续更新、加入或移出，合集的标签立刻跟着变，不需要回写磁盘。
+   * 普通作品原样返回同一个对象（零拷贝），只有合集会拿到一份派生副本。
+   */
+  withBundleTags(c) {
+    if (!c || !c.isBundle || !Array.isArray(c.bundleIds)) return c;
+    const out = Object.assign({}, c);
+    for (const k of ['tags', 'authors', 'characters', 'works']) {
+      const seen = new Set(), arr = [];
+      for (const id of c.bundleIds) {
+        const m = this.comic(id);
+        for (const v of (m && Array.isArray(m[k]) ? m[k] : [])) {
+          const key = String(v).trim().toLowerCase();
+          if (!key || seen.has(key)) continue;
+          seen.add(key); arr.push(v);
+        }
+      }
+      out[k] = arr;
+    }
+    return out;
+  }
+
   upsertComic(comic) {
     const i = this.data.comics.findIndex(c => c.id === comic.id);
     if (i >= 0) this.data.comics[i] = Object.assign({}, this.data.comics[i], comic);
@@ -148,19 +204,53 @@ class Store {
     return this.comic(comic.id);
   }
 
+  /** 删除合集/作品后的自愈：
+   *  1) 被删的若是合集本身，先释放它的全部成员（清 inBundleId），否则成员会留下
+   *     一个指向不存在合集的 inBundleId，从书库/首页/统计里永久消失。
+   *  2) 被删的若是普通作品，从所属合集的分册清单里摘掉，避免留下失效分册；
+   *     只剩 0/1 部时合集失去意义，自动解散并把剩余那部放回书库。 */
+  detachBundleMembers(ids) {
+    const set = new Set(ids.map(String));
+    let changed = false;
+    // 1) 删除合集本身：先解放其成员。
+    for (const c of this.data.comics) {
+      if (!c.isBundle || !set.has(String(c.id))) continue;
+      for (const id of (Array.isArray(c.bundleIds) ? c.bundleIds : [])) {
+        const m = this.comic(id);
+        if (m && m.inBundleId === c.id) { delete m.inBundleId; changed = true; }
+      }
+    }
+    // 2) 删除普通作品：从各合集分册里摘掉。
+    for (const c of this.data.comics) {
+      if (!c.isBundle || !Array.isArray(c.bundleIds)) continue;
+      const next = c.bundleIds.filter(id => !set.has(id));
+      if (next.length === c.bundleIds.length) continue;
+      c.bundleIds = next;
+      changed = true;
+      // 只剩 0/1 部时合集失去意义，直接解散，剩余那部也回到书库。
+      if (next.length < 2) {
+        for (const id of next) { const m = this.comic(id); if (m && m.inBundleId === c.id) delete m.inBundleId; }
+        this.data.comics = this.data.comics.filter(x => x.id !== c.id);
+      }
+    }
+    return changed;
+  }
+
   removeComic(id) {
     const before = this.data.comics.length;
+    const detached = this.detachBundleMembers([id]);
     this.data.comics = this.data.comics.filter(c => c.id !== id);
-    if (this.data.comics.length !== before) this.save();
+    if (this.data.comics.length !== before || detached) this.save();
     return before - this.data.comics.length;
   }
 
   removeComics(ids) {
     const set = new Set(ids.map(String));
+    const detached = this.detachBundleMembers(ids);
     const before = this.data.comics.length;
     this.data.comics = this.data.comics.filter(c => !set.has(c.id));
     const removed = before - this.data.comics.length;
-    if (removed) this.save();
+    if (removed || detached) this.save();
     return removed;
   }
 
@@ -320,9 +410,11 @@ class Store {
     const tags = new Map();
     const authors = new Map();
     for (const c of this.data.comics) {
-      if (c.lost) continue; // 失联作品已从磁盘消失，不计入标签/作者统计
-      for (const t of c.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
-      for (const a of c.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
+      if (c.lost || c.inBundleId) continue; // 失联/合集成员不计入统计（合集本身算一部）
+      // 合集的标签是成员并集，标签云与筛选要按继承后的结果计数。
+      const cc = this.withBundleTags(c);
+      for (const t of cc.tags || []) tags.set(t, (tags.get(t) || 0) + 1);
+      for (const a of cc.authors || []) authors.set(a, (authors.get(a) || 0) + 1);
     }
     this._facetsCache = {
       tags: [...tags.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
@@ -340,6 +432,7 @@ class Store {
       // 失联作品已从磁盘消失且默认隐藏：只单独计入 lost，绝不进入作品数/页数/收藏/评分等统计。
       // 有 recycledPath 的是真回收站条目，不算失联（回收站数量由 listRecycle 单独提供）。
       if (c.lost) { if (!c.recycledPath) lost++; continue; }
+      if (c.inBundleId) continue; // 合集成员已整合成一部，不重复计入作品/页数/收藏/评分
       comics++;
       pages += c.pageCount || 0;
       if (c.favorite) favorites++;
