@@ -191,7 +191,10 @@ function findDuplicates() {
   const seenIdx = new Map(); // 本次扫描里视为正主的条目，按标题/禁漫号索引，避免两两比较
   const byPath = new Map();
   const keeperIdx = buildKeeperIndex();
-  for (const c of store.comics) if (c.path && !c.lost && !c.inDuplicates && !c.duplicateHandled) byPath.set(c.path.toLowerCase(), c);
+  // 注意：这里必须保留 duplicateHandled 的记录——下面靠 own.duplicateHandled
+  // 把「比对过、已移回书库」的那份跳过。若在此排除，own 会是 undefined，那句
+  // 判断就永远失效，用户会被反复要求判定同一批作品。
+  for (const c of store.comics) if (c.path && !c.lost && !c.inDuplicates) byPath.set(c.path.toLowerCase(), c);
   const keysOf = o => {
     const out = [];
     const t = normTitle(o.title), c = normCode(o.code);
@@ -443,7 +446,10 @@ function listDuplicates() {
       keeper: keeper ? {
         id: keeper.id, title: keeper.title, code: keeper.code || '', folderName: keeper.folderName || '',
         path: keeper.path || '', pageCount: keeper.pageCount || 0,
-        coverUrl: keeper.cover ? '/thumb?id=' + encodeURIComponent(keeper.id) : ''
+        coverUrl: keeper.cover ? '/thumb?id=' + encodeURIComponent(keeper.id) : '',
+        // 正主是否真实存在：失联/记录无路径/文件夹已不在磁盘时为 false。
+        // 前端据此把这类孤儿显示成「正主已失联·唯一实体」，不再当待判重项。
+        exists: !!(keeper.path && !keeper.lost && fs.existsSync(keeper.path))
       } : null
     };
   });
