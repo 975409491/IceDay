@@ -1,4 +1,4 @@
-/* ChasteStorage v0.30 — 原生前端 */
+/* IceDay v0.31 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -120,7 +120,7 @@ function renderNav() {
   };
   const subs = (group, html) => state.expanded[group] ? `<div class="nav-subs nav-subs-${group}">${html}</div>` : '';
   const folderItems = folders.length ? folders.map(f =>
-    `<button class="nav-item nav-sub ${state.view === 'folder' && state.folderPath === f.path ? 'active' : ''}" data-folder="${esc(f.path)}" title="${esc(f.path)}">${ic.folder}<span>${esc(f.name)}</span><span class="badge">${f.count}</span></button>`).join('')
+    `<button class="nav-item nav-sub ${state.view === 'folder' && state.folderPath === f.path ? 'active' : ''}" data-folder="${esc(f.path)}" data-navfolder="${esc(f.path)}" title="${esc(f.path)} · 长按 0.1 秒拖动可调整顺序">${ic.folder}<span>${esc(f.name)}</span><span class="badge">${f.count}</span></button>`).join('')
     : '<div class="nav-empty">尚未添加书库</div>';
   const collItems = collections.map(c =>
     `<button class="nav-item nav-sub ${state.view === 'collection' && state.collectionId === c.id ? 'active' : ''}" data-collection="${esc(c.id)}">${ic.fav}<span>${esc(c.name)}</span><span class="badge">${c.count}</span>` +
@@ -224,7 +224,7 @@ async function render() {
     else if (v === 'profile' || v === 'settings') {
       state.profile = await api('/api/profile'); if (!fresh()) return;
       content.innerHTML = v === 'profile' ? viewProfile() : viewSettings();
-      if (v === 'settings') paintColorPicker();
+      if (v === 'settings') { paintColorPicker(); refreshBatchStatus(); refreshDupStatus(); }
     }
     else {
       const params = new URLSearchParams({ sort: state.sort });
@@ -234,10 +234,18 @@ async function render() {
       if (v === 'folder') params.set('folder', state.folderPath);
       if (v === 'tag') { params.set('tag', state.tag); params.set('tagMode', 'comic'); }
       if (pagedView()) { params.set('page', state.page); params.set('limit', pageCapacity()); params.set('cols', pageCols()); }
-      const r = await api('/api/comics?' + params);
+      const dupFolder = v === 'folder' && !!(state.boot?.folders || []).find(f => f.isDuplicates && f.path === state.folderPath);
+      const [r, dupData] = await Promise.all([
+        api('/api/comics?' + params),
+        dupFolder ? api('/api/duplicates/list').catch(() => ({ items: [] })) : Promise.resolve(null)
+      ]);
       if (!fresh()) return;
       state.comics = r.items; state.total = r.total;
       state.pages = r.pages || 1; state.page = r.page || (pagedView() ? state.page : 1);
+      if (dupFolder) {
+        state.dupInfo = new Map();
+        for (const it of (dupData?.items || [])) if (it.keeper) state.dupInfo.set(it.id, it.keeper);
+      }
       content.innerHTML = viewGrid();
     }
   } catch (e) { if (!fresh()) return; content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
@@ -253,7 +261,7 @@ async function render() {
 }
 
 function card(c, subText, subTitle) {
-  const sub = subText === undefined ? (c.tags?.[0] || '') : subText;
+  const sub = subText === undefined ? (c.tags?.length ? c.tags.join(' · ') : '') : subText;
   // 删除模式连失联作品（本地文件夹已不存在）也能选中，直接移除记录；移动模式只允许非失联的收藏作品
   const sel = state.selectMode && (state.selectKind === 'delete' || (c.favorite && !c.lost));
   const attrs = sel ? `data-sel="${c.id}"` : (c.lost ? '' : `data-read="${c.id}"`);
@@ -288,7 +296,11 @@ function viewHome() {
     section('推荐高分作品', h.topRated) + section('收藏作品', h.favorites) +
     section('随机推荐', h.random, '<button class="more" id="reroll">换一批 ↻</button>') + section('最近添加', h.newlyAdded);
 }
+function isDupFolder() {
+  return state.view === 'folder' && !!(state.boot?.folders || []).find(f => f.isDuplicates && f.path === state.folderPath);
+}
 function viewGrid() {
+  const dup = isDupFolder();
   const titles = { library: '本地库', favorites: '收藏夹', search: '搜索结果', tag: '标签：' + state.tag, settings: '设置',
     folder: state.boot?.folders?.find(f => f.path === state.folderPath)?.name || pathName(state.folderPath),
     collection: state.boot?.collections?.find(c => c.id === state.collectionId)?.name || '收藏夹' };
@@ -297,11 +309,221 @@ function viewGrid() {
   sub.push(state.total + ' 部作品');
   if (pagedView()) sub.push(`每页最多 ${pageCapacity()} 本（${pageCols()} 列 × ${pageRows()} 行）`);
   const body = state.comics.length
-    ? `${gridOpen()}${state.comics.map(card).join('')}</div>`
-    : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
-  const tip = (state.view === 'favorites' || state.view === 'collection') && (state.boot?.collections || []).length > 1
-    ? '<div class="hint" style="margin:0 0 10px">长按卡片约 0.1 秒后拖到左侧收藏夹即可移动；也可用右上角「移动」批量操作。</div>' : '';
+    ? `${gridOpen()}${state.comics.map(c => dup ? dupCard(c) : card(c)).join('')}</div>`
+    : `<div class="empty"><span class="big">◫</span>${dup ? '检视库是空的，没有待比对的重复作品' : '没有找到作品<br>' + (state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试')}</div>`;
+  const tip = dup
+    ? '<div class="hint" style="margin:0 0 10px">这里存放的是从书库里<b>移动</b>出来的那一份实体文件夹（不是复制）。正主仍留在原书库，这里没有多占一份图片。点「对比」并排查看两个文件夹的页数、体积和封面差异，再决定保留哪一份；误判可「移回原书库」。</div>'
+    : (state.view === 'favorites' || state.view === 'collection') && (state.boot?.collections || []).length > 1
+      ? '<div class="hint" style="margin:0 0 10px">长按卡片约 0.1 秒后拖到左侧收藏夹即可移动；也可用右上角「移动」批量操作。</div>' : '';
   return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${tip}${body}${pager()}`;
+}
+/** 检视库卡片：显示重复理由与正主，提供并排对比与移回原书库。 */
+function dupCard(c) {
+  const cover = c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>';
+  const keeper = state.dupInfo?.get?.(c.id);
+  return `<div class="card dup-card">
+    <div class="card-cover">${cover}
+      <button class="card-detail" data-dupcompare="${c.id}">对比</button>
+      <button class="card-del" data-duprestore="${c.id}" title="移回原书库">↩</button></div>
+    <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
+    <div class="card-sub" title="${esc(keeper?.title || '')}">${c.duplicateReason ? '判重：' + esc(c.duplicateReason) : ''}${keeper?.title ? ' · 正主：' + esc(keeper.title) : ''}</div>
+  </div>`;
+}
+/** 并排比对：正主 vs 重复件，封面 + 关键字段一眼对照。 */
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  return n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB'
+    : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB'
+      : n >= 1024 ? (n / 1024).toFixed(0) + ' KB' : n + ' B';
+}
+/** 规范文件夹名：作品名_禁漫号。parseFolderName 能原样解析回 title/code，刷新后不会被改回去。 */
+function suggestFolderName(title, code, oldName) {
+  const t = String(title || '').trim()
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '').replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '').slice(0, 160).trim();
+  const c = String(code || '').trim().replace(/[^0-9A-Za-z_-]/g, '');
+  const base = t || String(oldName || '').trim() || '未命名';
+  return c ? base + '_' + c : base;
+}
+
+/** 并排比对的是两个真实存在的文件夹：展示体积/图片数/修改时间等实质差异，而不是雷同的元数据。 */
+async function showDupCompare(id) {
+  try {
+    // 轻量接口：只读这两个文件夹，不对所有书库重新扫描磁盘。
+    const d = await api('/api/duplicates/compare?id=' + encodeURIComponent(id));
+    const k = d.keeper, it = d.item;
+    const targets = new Map();
+    if (k.id) targets.set(k.id, k);
+    if (it.id) targets.set(it.id, it);
+    const side = (x, tag) => {
+      const can = !!(x.exists && x.id);
+      return `<div class="cmp-side ${x.exists ? '' : 'cmp-gone'}">
+      <h4>${esc(x.label)}${tag ? ` <span class="cmp-tag">${tag}</span>` : ''}</h4>
+      <div class="cmp-cover">${x.coverUrl ? `<img src="${x.coverUrl}" alt="">` : `<div class="ph">${x.exists ? '无封面' : '正主已失联/不存在'}</div>`}</div>
+      <div class="cmp-fields">
+        <div><span>作品名</span><b>${esc(x.title || '—')}</b></div>
+        <div><span>禁漫号</span><b>${esc(x.code || '—')}</b></div>
+        <div class="cmp-key"><span>图片数</span><b>${x.files || 0} 张</b></div>
+        <div class="cmp-key"><span>占用空间</span><b>${fmtBytes(x.bytes)}</b></div>
+        <div><span>页数</span><b>${x.pageCount || 0}</b></div>
+        <div><span>修改时间</span><b>${x.mtime ? esc(x.mtime.slice(0, 10)) : '—'}</b></div>
+        <div><span>文件夹</span><b class="cmp-path" title="${esc(x.folderName || '')}">${esc(x.folderName || '—')}</b></div>
+        <div><span>磁盘路径</span><b class="cmp-path" title="${esc(x.path || '')}">${esc(x.path || '—')}</b></div>
+      </div>
+      <div class="cmp-actions">
+        <button class="btn" data-ed="${can ? esc(x.id) : ''}" data-edlabel="${esc(x.label)}" ${can ? '' : 'disabled'} title="修改作品信息并同步重命名文件夹">编辑信息</button>
+        <button class="btn" data-pv="${can ? esc(x.id) : ''}" ${can ? '' : 'disabled'} title="展开前几页图片，判断内容是否重复">预览内容</button>
+      </div>
+      <div class="cmp-preview" data-pvbox="${esc(x.id)}" hidden></div>
+    </div>`;
+    };
+    const diff = (() => {
+      if (!k.exists) return '<b>注意：正主已失联或记录不存在</b>，这份检视库里的文件已是唯一实体，建议「移回原书库」而不是删除。';
+      const parts = [];
+      if (k.files !== it.files) parts.push(`图片数 ${k.files} / ${it.files} 张`);
+      if (k.bytes !== it.bytes) parts.push(`体积 ${fmtBytes(k.bytes)} / ${fmtBytes(it.bytes)}`);
+      if (k.pageCount !== it.pageCount) parts.push(`页数 ${k.pageCount} / ${it.pageCount}`);
+      return parts.length ? '两份文件并不相同：' + parts.join(' · ') + '（正主 / 移出件）。请据此判断保留哪一份。'
+        : '两份文件的图片数与体积完全一致，多半确为同一份内容的重复。';
+    })();
+    const body = `<div class="hint" style="margin:0 0 12px">系统判定理由：<b>${esc(d.reason)}</b>。<br>
+      这是两个<b>独立的文件夹</b>：正主仍留在原书库，另一份是被<b>移动</b>（不是复制）到检视库的实体文件，不额外占用图片副本。<br>${diff}<br>
+      拿不准时点「预览内容」<b>并排看两边的实际页面</b>；作品名贴错了可点「编辑信息」用禁漫号抓取正确名字，改动会同步到磁盘文件夹名。</div>
+      <div class="cmp-wrap">${side(k, '保留')}${side(it, '待确认')}</div>`;
+    const foot = `<span class="spacer"></span><button class="btn" data-close>关闭</button><button class="btn" id="cmpRestore">移回原书库</button><button class="btn danger-solid" id="cmpDelete">确认重复，删除移出件</button>`;
+    modal('重复作品比对', body, foot);
+    const done = () => { pendingConfirm = null; closeModal(); };
+    pendingConfirm = done;
+    $('#cmpRestore').onclick = async () => { done(); await restoreDupItem(id); };
+    $('#cmpDelete').onclick = async () => { done(); await deleteDupItem(id); };
+    document.querySelector('.modal-close').onclick = done;
+    document.querySelectorAll('#overlay [data-ed]').forEach(btn => {
+      btn.onclick = () => { if (!btn.disabled) openDupEdit(btn.dataset.ed, btn.dataset.edlabel, id, targets.get(btn.dataset.ed)); };
+    });
+    document.querySelectorAll('#overlay [data-pv]').forEach(btn => {
+      btn.onclick = () => { if (!btn.disabled) dupPreview(btn.dataset.pv, btn); };
+    });
+  } catch (e) { toast(e.message); }
+}
+
+/** 编辑正主或移出件的信息：复用比对接口已返回的快照，不再额外请求详情（避免扫描几百页目录）。 */
+async function openDupEdit(targetId, label, dupId, snap) {
+  if (!snap || !snap.exists) return toast('该作品已失联，无法编辑');
+  const c = snap;
+  const oldName = c.folderName || pathName(c.path);
+  let remote = null, touched = false;
+  const body = `<div class="hint" style="margin:0 0 14px">正在编辑：<b>${esc(label)}</b>。<br>
+    改动会<b>同时重命名磁盘上的文件夹</b>，这样刷新后作品名不会被旧文件夹名覆盖回去。<br>
+    「文件夹名」默认按 <b>作品名_禁漫号</b> 生成（解析结果与填写值一致）；你也可以手动改回带汉化组/社团标签的名字，保存后<b>作品名以文件夹名为准</b>。</div>
+    <div class="form-row"><label>作品名</label><input type="text" id="edTitle" value="${esc(c.title || '')}" placeholder="正确作品名"></div>
+    <div class="form-row"><label>禁漫号</label><input type="text" id="edCode" value="${esc(c.code || '')}" placeholder="例如 1496080"></div>
+    <div class="form-row"><label>文件夹名</label><input type="text" id="edFolder" value="${esc(suggestFolderName(c.title, c.code, oldName))}"></div>
+    <div class="ed-old">原名：${esc(oldName)}</div>
+    <div class="ed-fetch"><button class="btn" id="edFetch">从禁漫天堂抓取正确作品名</button><span id="edFetchMsg" class="hint"></span></div>
+    <div class="hint" style="margin:10px 0 0">抓取会一并补齐标签 / 作者 / 简介等元数据（保存时生效）；作品名会先填入上方输入框，<b>确认后点保存</b>才会改动文件夹。</div>`;
+  const foot = `<span class="spacer"></span><button class="btn" id="edCancel">取消</button><button class="btn primary" id="edSave">保存并重命名文件夹</button>`;
+  modal('编辑作品信息', body, foot);
+  const titleEl = $('#edTitle'), codeEl = $('#edCode'), folderEl = $('#edFolder');
+  const recalc = () => { if (!touched) folderEl.value = suggestFolderName(titleEl.value, codeEl.value, oldName); };
+  titleEl.oninput = recalc;
+  codeEl.oninput = recalc;
+  folderEl.oninput = () => { touched = true; };
+  $('#edFetch').onclick = async () => {
+    const code = codeEl.value.trim();
+    if (!code) return toast('请先填写禁漫号');
+    const btn = $('#edFetch'); btn.disabled = true; btn.textContent = '抓取中…';
+    $('#edFetchMsg').textContent = '';
+    try {
+      const r = await api('/api/duplicates/fetch', { method: 'POST', body: { code } });
+      remote = r;
+      titleEl.value = r.title;
+      if (r.code) codeEl.value = r.code;
+      recalc();
+      $('#edFetchMsg').textContent = '已抓到作品名，确认后点「保存」生效';
+      toast('已填入抓到的作品名：' + r.title);
+    } catch (e) {
+      $('#edFetchMsg').textContent = e.message;
+      toast(e.message);
+    } finally {
+      btn.disabled = false; btn.textContent = '从禁漫天堂抓取正确作品名';
+    }
+  };
+  $('#edCancel').onclick = () => showDupCompare(dupId);
+  $('#edSave').onclick = async () => {
+    const btn = $('#edSave');
+    const folderName = folderEl.value.trim();
+    if (!folderName) return toast('文件夹名不能为空');
+    btn.disabled = true; btn.textContent = '保存中…';
+    try {
+      const r = await api('/api/duplicates/edit', {
+        method: 'POST',
+        body: { id: targetId, dupId, title: titleEl.value.trim(), code: codeEl.value.trim(), folderName, meta: remote }
+      });
+      toast(r.renamed ? '已保存并重命名文件夹：' + r.folderName : '已保存作品信息');
+      await showDupCompare(dupId);
+    } catch (e) {
+      toast(e.message);
+      btn.disabled = false; btn.textContent = '保存并重命名文件夹';
+    }
+  };
+}
+
+/** 在比对弹窗内展开该作品前若干页图片；两侧可同时展开，直接并排判断内容是否重复。 */
+async function dupPreview(targetId, btn) {
+  const box = [...document.querySelectorAll('#overlay [data-pvbox]')].find(b => b.dataset.pvbox === targetId);
+  if (!box) return;
+  if (!box.hidden) { box.hidden = true; btn.textContent = '预览内容'; return; }
+  box.hidden = false; btn.textContent = '收起预览';
+  box._targetId = targetId;
+  if (box._urls) return;
+  box.innerHTML = '<div class="hint">正在读取页面…</div>';
+  try {
+    const c = await api('/api/comics/' + encodeURIComponent(targetId));
+    const urls = c.pageUrls || [];
+    if (!urls.length) { box.innerHTML = '<div class="hint">该作品没有可预览的页面</div>'; return; }
+    box._urls = urls;
+    renderDupPreview(box, true);
+  } catch (e) {
+    box.innerHTML = '<div class="hint">读取失败：' + esc(e.message) + '</div>';
+  }
+}
+function renderDupPreview(box, reset) {
+  const urls = box._urls || [];
+  const shown = reset ? 0 : Number(box.dataset.shown || 0);
+  const next = Math.min(urls.length, shown + 6);
+  const imgs = urls.slice(0, next).map((u, i) =>
+    `<div class="pv-thumb" data-pvpage="${i}" title="第 ${i + 1} 页 · 点此在阅读器中打开本页"><img loading="lazy" src="${esc(u)}" alt="第 ${i + 1} 页"><span>${i + 1}</span></div>`).join('');
+  const more = next < urls.length ? '<button class="btn" data-pvmore>再显示 6 页</button>' : '';
+  box.innerHTML = `<div class="pv-strip">${imgs}</div>
+    <div class="pv-foot"><span>已显示 ${next} / ${urls.length} 页</span>${more}<button class="btn" data-pvreader>用阅读器打开</button></div>`;
+  box.dataset.shown = String(next);
+  box.querySelectorAll('[data-pvpage]').forEach(el => {
+    el.onclick = () => openReader(box._targetId, Number(el.dataset.pvpage)).catch(x => toast(x.message));
+  });
+  const m = box.querySelector('[data-pvmore]');
+  if (m) m.onclick = () => renderDupPreview(box, false);
+  const rd = box.querySelector('[data-pvreader]');
+  if (rd) rd.onclick = () => openReader(box._targetId).catch(x => toast(x.message));
+}
+/** 确认误判：把重复件移回原书库。 */
+async function restoreDupItem(id) {
+  const yes = await askConfirm('移回原书库', '<div style="font-size:13px;color:#666;line-height:1.9">确认这是误判？该作品文件夹会移回它原来的书库位置，并从检视库移除。正主不受影响。</div>', '移回原书库');
+  if (!yes) return;
+  try {
+    const r = await api('/api/duplicates/restore', { method: 'POST', body: { ids: [id] } });
+    toast(`已移回 ${r.restored.length} 部${r.failed.length ? `，${r.failed.length} 部失败` : ''}`);
+    await bootstrap(); await render();
+  } catch (e) { toast(e.message); }
+}
+/** 确认重复：把重复件移入回收站（可还原），正主不受影响。 */
+async function deleteDupItem(id) {
+  const yes = await askConfirm('删除移出件', '<div style="font-size:13px;color:#666;line-height:1.9">确认这是重复作品？检视库里的这份实体文件夹会移入<b>回收站</b>（可在回收站还原或彻底删除），并从检视库移除。<b>留在原书库的正主不受影响</b>。</div>', '移入回收站');
+  if (!yes) return;
+  try {
+    const r = await api('/api/duplicates/delete', { method: 'POST', body: { ids: [id] } });
+    toast(`已删除 ${r.deleted.length} 个副本${r.failed.length ? `，${r.failed.length} 个失败` : ''}（可在回收站还原）`);
+    await bootstrap(); await render();
+  } catch (e) { toast(e.message); }
 }
 function viewRecycle() {
   const r = state.recycle, cap = pageCapacity();
@@ -401,7 +623,7 @@ function viewDetail() {
   ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。可在左栏「回收站」一键还原，或彻底清空释放磁盘空间。</div>` : ''}
   <div class="detail">
     <div class="detail-cover">${c.lost ? '<div class="detail-lost">关联漫画已失联</div>' : (c.coverUrl ? `<img src="${c.coverUrl}" alt="">` : '')}
-      <div class="cover-foot">${esc(c.folderName)}<br>本地路径：${esc(c.path)}<br>${c.chapters?.length || 1} 个章节 · 共 ${c.pageCount} 页
+      <div class="cover-foot"><span class="cover-tags">${tags.length ? '标签：' + tags.map(esc).join(' · ') : '暂无标签'}</span><br>本地路径：${esc(c.path)}<br>${c.chapters?.length || 1} 个章节 · 共 ${c.pageCount} 页
       <div class="chapter-list">${(c.chapters || []).map(ch => `<span class="chip click" data-chapter="${ch.start}">${esc(ch.name)} (${ch.count})</span>`).join('')}</div></div>
     </div>
     <div>
@@ -416,6 +638,7 @@ function viewDetail() {
         ${c.lost ? '<button class="btn" disabled>无法阅读（已失联）</button>' : `<button class="btn primary" data-read="${c.id}">开始阅读</button>`}
         <button class="btn" id="jumpReview">评论 (${c.reviews?.length || 0})</button>
         <button class="btn" id="importMeta">导入元数据</button>
+        <button class="btn" id="fetchMeta" ${c.code ? '' : 'disabled'} title="${c.code ? '根据禁漫号从禁漫天堂抓取作品详情' : '请先填写禁漫号'}">从禁漫天堂抓取</button>
         ${c.lost ? '' : `<button class="btn ${c.favorite ? 'ghost-active' : ''}" data-fav="${c.id}">${c.favorite ? '★ 已收藏' : '☆ 收藏'}</button>`}
         <button class="btn ${c.liked ? 'ghost-active' : ''}" data-like="${c.id}">${c.liked ? '♥ 已喜欢' : '♡ 喜欢'}</button>
         ${tags.length ? `<button class="btn" id="sameTag">搜同标签作品</button>` : ''}
@@ -424,7 +647,7 @@ function viewDetail() {
       ${c.description ? `<div class="description">${esc(c.description)}</div>` : '<div class="description" style="color:#bbb">暂无叙述，可在「导入元数据」或编辑要素里补充。</div>'}
       <div class="meta-line">${esc(dateLine)}</div>
       ${c.uploader ? `<div class="meta-line">上传者：${esc(c.uploader)}</div>` : ''}
-      <div class="meta-line">元数据来源：${esc(c.metaSource || 'local')}</div>
+      <div class="meta-line">元数据来源：${esc(({ local: '本地', manual: '手工编辑', html: 'HTML 导入', online: '禁漫天堂' })[c.metaSource] || c.metaSource || '本地')}</div>
       <div class="detail-sep"></div>
       <div class="section" style="margin-bottom:8px"><h2>我的评分与书评</h2></div>
       <div class="stars" id="stars">${[1, 2, 3, 4, 5].map(n => `<span class="star ${n <= (c.rating || 0) ? 'on' : ''}" data-star="${n}">★</span>`).join('')}
@@ -517,7 +740,8 @@ async function importPath(folder) {
     });
     await bootstrap();
     go('library');
-    toast(r.added ? `已加载 ${r.added} 部漫画${r.skipped ? `，跳过 ${r.skipped} 部重名` : ''}` : '没有找到新的漫画文件夹');
+    toast(r.added ? `已加载 ${r.added} 部漫画${r.skipped ? `，跳过 ${r.skipped} 部重复` : ''}` : '没有找到新的漫画文件夹');
+    await offerDuplicateCleanup(); // 自动检测重复并给清单，确认后移入 duplicates/
   } catch (e) { toast(e.message); }
 }
 function askDuplicate(n) {
@@ -530,6 +754,43 @@ function askDuplicate(n) {
     $('#dupKeep').onclick = () => done(false);
     $('#dupCancel').onclick = () => done(null);
     document.querySelector('.modal-close').onclick = () => done(null);
+  });
+}
+
+/* ---------------- 重复作品：清单 + 移入 duplicates/ 检视 ---------------- */
+/** 扫描重复文件夹，弹出带勾选的清单；确认后把勾选的移入 duplicates/。 */
+async function offerDuplicateCleanup() {
+  try {
+    const r = await api('/api/duplicates');
+    if (!r.pendingCount) return;
+    const ids = await askDuplicateMove(r.pending);
+    if (!ids || !ids.length) return;
+    const res = await api('/api/duplicates/move', { method: 'POST', body: { ids } });
+    const notes = [`已移入 ${res.moved.length} 个重复文件夹到 duplicates/ 供检视`];
+    if (res.removed) notes.push(`移除 ${res.removed} 条重复记录`);
+    if (res.failed.length) notes.push(`${res.failed.length} 个移动失败`);
+    toast(notes.join('，'));
+  } catch (e) { toast('重复检测失败：' + e.message); }
+}
+/** 勾选清单弹窗，返回要移走的 id 数组（取消为空数组）。 */
+function askDuplicateMove(items) {
+  return new Promise(resolve => {
+    const rows = items.map(it => `<label class="dup-row"><input type="checkbox" class="dup-check" value="${esc(it.id)}" checked>
+      <span class="dup-main"><b>${esc(it.title)}</b>${it.code ? ` <span class="dup-code">${esc(it.code)}</span>` : ''}
+        <span class="hint" style="margin:0">${esc(it.reason)} · 与「${esc(it.matchTitle || '已收录作品')}」重复${it.pageCount ? ` · ${it.pageCount} 页` : ''}</span>
+        <span class="dup-path">${esc(it.path)}</span></span></label>`).join('');
+    const body = `<div class="hint" style="margin:0 0 10px">检测到以下 <b>${items.length}</b> 个重复文件夹（名称或禁漫号与已收录作品相同）。勾选确认后会把它们<b>移动到项目内 duplicates/ 目录</b>，方便你集中检视；正主作品与其评分书评不受影响。</div>
+      <div class="dup-list">${rows}</div>
+      <label class="dup-all"><input type="checkbox" id="dupAll" checked> 全选</label>`;
+    const foot = `<span class="spacer"></span><button class="btn" id="dupMoveCancel">稍后处理</button><button class="btn primary" id="dupMoveOk">移入选中的文件夹</button>`;
+    modal('重复作品清单', body, foot);
+    const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
+    pendingConfirm = () => done([]);
+    const picks = () => [...document.querySelectorAll('.dup-check:checked')].map(x => x.value);
+    $('#dupAll').onchange = e => document.querySelectorAll('.dup-check').forEach(x => { x.checked = e.target.checked; });
+    $('#dupMoveCancel').onclick = () => done([]);
+    $('#dupMoveOk').onclick = () => done(picks());
+    document.querySelector('.modal-close').onclick = () => done([]);
   });
 }
 
@@ -803,8 +1064,19 @@ async function applyCardDrag(id, collectionId) {
     toast(`已${c?.favorite ? '移动' : '收藏'}到「${name}」`);
   } catch (e) { toast(e.message); }
 }
+let navDrag = null;
 document.addEventListener('mousedown', e => {
-  if (e.button !== 0 || state.selectMode || e.target.closest('button,input,select,#overlay,#reader,.recycle-row,.delete-bar')) return;
+  if (e.button !== 0 || state.selectMode) return;
+  // 书库导航项本身是 button，必须先于下面的 button 排除判断处理。
+  const nav = e.target.closest('[data-navfolder]');
+  if (nav) {
+    if (e.target.closest('#overlay,#reader,.recycle-row,.delete-bar')) return;
+    const d = { path: nav.dataset.navfolder, x: e.clientX, y: e.clientY, active: false, over: '', after: false, moved: false };
+    d.timer = setTimeout(() => startNavDrag(d), 100);
+    navDrag = d;
+    return;
+  }
+  if (e.target.closest('button,input,select,#overlay,#reader,.recycle-row,.delete-bar')) return;
   const card = e.target.closest('.card[data-read]');
   if (!card) return;
   const d = { id: card.dataset.read, x: e.clientX, y: e.clientY, active: false, target: '' };
@@ -845,8 +1117,92 @@ document.addEventListener('mouseup', () => {
   setTimeout(() => { suppressClick = false; }, 90);
   if (target) applyCardDrag(d.id, target);
 });
-document.addEventListener('dragstart', e => { if (cardDrag) e.preventDefault(); });
-window.addEventListener('blur', cancelCardDrag);
+document.addEventListener('dragstart', e => { if (cardDrag || navDrag) e.preventDefault(); });
+window.addEventListener('blur', () => { cancelCardDrag(); cancelNavDrag(); });
+
+/* ---------- 左侧书库导航项：长按 0.1 秒拖动排序 ---------- */
+function clearNavDropMarks() {
+  document.querySelectorAll('[data-navfolder].drop-before,[data-navfolder].drop-after')
+    .forEach(el => el.classList.remove('drop-before', 'drop-after'));
+}
+function endNavDragVisuals(d) {
+  d.ghost?.remove();
+  document.body.classList.remove('nav-dragging');
+  document.querySelectorAll('[data-navfolder]').forEach(el => el.classList.remove('drop-before', 'drop-after', 'dragging'));
+}
+function startNavDrag(d) {
+  d.active = true;
+  suppressClick = true;
+  const name = (state.boot?.folders || []).find(f => f.path === d.path)?.name || pathName(d.path);
+  const ghost = document.createElement('div');
+  ghost.className = 'drag-ghost nav-drag-ghost';
+  ghost.innerHTML = `${ic.folder}<span>${esc(name)}</span><em>拖到目标位置调整顺序</em>`;
+  document.body.appendChild(ghost);
+  d.ghost = ghost;
+  document.body.classList.add('nav-dragging');
+  // 折叠时先展开，保证排序目标可见；DOM 重建无妨，后面只按 data-navfolder 定位
+  if (!state.expanded.library) { state.expanded.library = true; renderNav(); }
+  document.querySelectorAll('[data-navfolder]').forEach(el => {
+    if (el.dataset.navfolder === d.path) el.classList.add('dragging');
+  });
+  Object.assign(ghost.style, { left: (d.x + 14) + 'px', top: (d.y + 14) + 'px' });
+}
+function cancelNavDrag() {
+  const d = navDrag;
+  if (!d) return;
+  clearTimeout(d.timer); navDrag = null;
+  if (!d.active) return;
+  endNavDragVisuals(d);
+  setTimeout(() => { suppressClick = false; }, 90);
+}
+async function applyNavDrag(d) {
+  const list = [...document.querySelectorAll('#navMain [data-navfolder]')].map(el => el.dataset.navfolder);
+  if (!list.includes(d.path) || !d.over) return;
+  const rest = list.filter(p => p !== d.path);
+  let idx = rest.indexOf(d.over);
+  if (idx < 0) return;
+  if (d.after) idx++;
+  rest.splice(idx, 0, d.path);
+  if (rest.every((p, i) => p === list[i])) return; // 顺序没变就不写盘
+  try {
+    await api('/api/library/reorder', { method: 'POST', body: { paths: rest } });
+    await bootstrap();
+    renderNav();
+    toast('书库顺序已保存');
+  } catch (e) { toast(e.message); renderNav(); }
+}
+document.addEventListener('mousemove', e => {
+  const d = navDrag;
+  if (!d) return;
+  if (!d.active) {
+    // 0.1 秒内就大幅移动：视为普通点击/划过，取消拖拽
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 14) { clearTimeout(d.timer); navDrag = null; }
+    return;
+  }
+  if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8) d.moved = true;
+  Object.assign(d.ghost.style, { left: (e.clientX + 14) + 'px', top: (e.clientY + 14) + 'px' });
+  clearNavDropMarks();
+  d.over = ''; d.after = false;
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  const el = under?.closest?.('[data-navfolder]');
+  if (el) {
+    const r = el.getBoundingClientRect();
+    d.over = el.dataset.navfolder;
+    d.after = e.clientY > r.top + r.height / 2;
+    if (d.over !== d.path) el.classList.add(d.after ? 'drop-after' : 'drop-before');
+  }
+});
+document.addEventListener('mouseup', () => {
+  const d = navDrag;
+  if (!d) return;
+  clearTimeout(d.timer); navDrag = null;
+  if (!d.active) return; // 0.1 秒内松手：按普通点击处理
+  endNavDragVisuals(d);
+  // 长按后原地松手（没真正拖动）：仍按普通点击打开书库
+  if (!d.moved && !d.over) { suppressClick = false; return; }
+  setTimeout(() => { suppressClick = false; }, 90);
+  if (d.over) applyNavDrag(d);
+});
 
 /* 左键按住框选 */
 let boxSel = null, suppressClick = false;
@@ -1075,11 +1431,31 @@ function viewSettings() {
   <div class="form-row"><label>站点地址</label><input type="text" id="setBase" value="${esc(s.metadataBaseUrl || 'https://18comic.vip')}"></div>
   <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
   <div class="form-row"><label>&nbsp;</label><button class="btn primary small" id="saveSettings">保存设置</button></div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>批量抓取元数据</h2>
+    <div class="hint" style="margin:0 0 8px">按禁漫号从禁漫天堂抓取标签、作者、登场人物、简介等；<b>已抓取过的作品自动跳过</b>，没有禁漫号的也会跳过。</div>
+    <div class="hint" style="margin:0 0 10px">待抓取：<b id="batchPending">—</b> 部</div>
+    <div class="form-row"><label>&nbsp;</label><button class="btn primary small" id="batchFetchBtn">开始批量抓取</button></div>
+    <div class="hint" id="batchStatus" style="margin:0"></div>
+  </div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>重复作品</h2>
+    <div class="hint" style="margin:0 0 10px">名称或禁漫号相同的作品会被视为重复。确认后把重复的那份移入左栏「重复检视库」，可在那里把正主与重复件<b>并排比对</b>，误判可一键移回原书库；正主数据不受影响。检视库就是普通书库，可像其他书库一样点开浏览。</div>
+    <div class="hint" style="margin:0 0 10px">待处理：<b id="dupPendingCount">—</b> 个 · 检视库中：<b id="dupMovedCount">—</b> 部</div>
+    <div class="form-row"><label>&nbsp;</label><button class="btn small" id="dupScanBtn">检测并处理重复</button><button class="btn small" id="dupOpenBtn">打开检视库文件夹</button></div>
+  </div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>失联作品</h2>
+    <div class="hint" style="margin:0 0 10px">书库里记录的作品，若本地文件夹已被删除或移走，点「刷新」后会自动标为失联并从列表隐藏；评分、书评、收藏与阅读进度都保留。文件夹放回来后再次刷新即可自动恢复。</div>
+    <div class="hint" style="margin:0 0 10px">当前失联：<b id="lostCount">—</b> 部</div>
+    <div class="form-row"><label>&nbsp;</label><button class="btn small danger" id="purgeLostBtn">清理全部失联记录</button></div>
+  </div>
   <div class="detail-sep"></div><div class="section"><h2>已添加的书库</h2>
+  <div class="hint" style="margin:0 0 10px">左侧书库列表可<b>长按 0.1 秒后拖动</b>调整顺序：拖到目标书库的上半部会插到它前面、下半部插到它后面；顺序自动保存，重启后不变。</div>
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}${f.exists ? '' : ' <span class="missing-tag">书库缺失</span>'}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))} · ${f.count} 部${f.exists ? '' : ' · 点顶栏「刷新」可移除'}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.30 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">IceDay v0.31 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -1175,9 +1551,9 @@ function openReaderAutoMenu(btn) {
   placeReaderMenu(m, btn);
 }
 function habitDirHint(dir) {
-  return dir === 'rtl' ? '← 下一页 · → 上一页'
+  return dir === 'rtl' ? '← 下一页 · → 上一页 · 滚轮翻页'
     : dir === 'down' ? '↓ 平滑下滚 · ↑ 平滑上滚（滚轮 / 长按）'
-      : '→ 下一页 · ← 上一页';
+      : '→ 下一页 · ← 上一页 · 滚轮翻页';
 }
 /* ----- 向下阅读：连续纵向滚动 + 平滑过渡 ----- */
 const WHEEL_MERGE = 90;      // 同一手势内连续 wheel 的合并窗口（远短于原先 350ms 硬冷却）
@@ -1186,6 +1562,7 @@ const KEY_HOLD_DELAY = 220;  // 按住方向键多久后进入缓慢连续滚动
 const KEY_HOLD_SPEED = 14;   // 连续滚动每帧像素（约 1.2~1.5 秒过一屏）
 const scr = { raf: 0, driving: false, group: 0, tops: [], from: 0, to: 0, t0: 0, dur: 0 };
 const wheelState = { last: 0, accum: 0, steps: 0 };
+const flipWheelState = { last: 0, accum: 0, pages: 0 }; // 左右翻页习惯下的滚轮状态
 const hold = { dir: 0, raf: 0, start: 0, last: 0 };
 let progressAt = 0, lastProgressPage = -1, topRefreshRaf = 0;
 
@@ -1289,6 +1666,22 @@ function onReaderWheel(e) {
     wheelState.steps = want;
   } else if (fresh) wheelState.steps = 1;
 }
+/** 左右翻页习惯的滚轮：下滚=下一页，上滚=上一页；同一手势惯性最多翻两页。 */
+const FLIP_WHEEL_MERGE = 90;
+const FLIP_WHEEL_UNIT = 100;
+function onFlipWheel(e) {
+  const now = performance.now(), dir = e.deltaY > 0 ? 1 : -1;
+  const fresh = now - flipWheelState.last > FLIP_WHEEL_MERGE;
+  if (fresh) { flipWheelState.accum = 0; flipWheelState.pages = 1; flip(dir); }
+  flipWheelState.last = now;
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? (window.innerHeight || 800) : 1;
+  flipWheelState.accum += Math.abs(e.deltaY) * unit;
+  const want = Math.min(2, Math.max(1, Math.floor(flipWheelState.accum / FLIP_WHEEL_UNIT)));
+  if (want > flipWheelState.pages) {
+    for (let k = flipWheelState.pages; k < want; k++) flip(dir);
+    flipWheelState.pages = want;
+  }
+}
 /** 短按平滑过渡一屏，按住则进入缓慢连续滚动。 */
 function startKeyHold(dir) {
   if (hold.dir === dir && hold.raf) return;
@@ -1321,6 +1714,7 @@ function buildReaderStage() {
   const st = $('#rStage');
   if (!st) return;
   cancelScrollAnim(); stopKeyHold();
+  flipWheelState.last = 0; flipWheelState.accum = 0; flipWheelState.pages = 0;
   st.classList.toggle('down', vert);
   if (vert) {
     const urls = reader.comic.pageUrls, step = h.pages, groups = [];
@@ -1358,8 +1752,9 @@ async function openReader(id, page = 0) {
     const hit = e.target.closest('.reader-hit'); if (hit) flip(Number(hit.dataset.flip));
   };
   $('#rStage').onwheel = e => {
-    if (habit().direction !== 'down') return;
-    e.preventDefault(); onReaderWheel(e);
+    e.preventDefault();
+    if (habit().direction === 'down') onReaderWheel(e);
+    else onFlipWheel(e); // 左右翻页习惯也支持鼠标滚轮
   };
   $('#rPage').onchange = e => show(Number(e.target.value) - 1);
   $('#rFit').onclick = () => {
@@ -1513,6 +1908,8 @@ function flip(d) {
 }
 function closeReader() {
   if (!reader) return;
+  flushProgress();
+  api('/api/flush', { method: 'POST', body: {} }).catch(() => {}); // 关闭时立即落盘节流中的进度
   stopAutoRead(); cancelScrollAnim(); stopKeyHold(); closeMenus();
   reader = null; $('#reader').hidden = true; $('#reader').innerHTML = '';
 }
@@ -1534,7 +1931,7 @@ document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
   if (t.closest('.reader-menu') && !t.closest('button')) return;
-  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage]');
+  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme],[data-bmread],[data-bmedit],[data-bmdel],[data-gotopage],[data-dupcompare],[data-duprestore]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
@@ -1558,6 +1955,8 @@ document.addEventListener('click', async e => {
   if (d.folder) { state.expanded.library = true; return go('folder', { folderPath: d.folder }); }
   if (d.collection) { state.expanded.favorites = true; return go('collection', { collectionId: d.collection }); }
   if ('back' in d) return goBack();
+  if (d.dupcompare) return showDupCompare(d.dupcompare);
+  if (d.duprestore) return restoreDupItem(d.duprestore);
   if (d.read) return openReader(d.read).catch(x => toast(x.message));
   if (d.bmread) return openBookmark(d.bmread);
   if (d.bmedit) return editBookmarkReason(d.bmedit);
@@ -1652,10 +2051,34 @@ document.addEventListener('click', async e => {
   if (btn.id === 'addBtn') return openAddMenu();
   if (btn.id === 'avatarBtn') return go('profile');
   if (btn.id === 'refreshBtn') {
-    state.randomRefresh = true; await bootstrap();
-    const missing = (state.boot?.folders || []).filter(f => !f.exists);
-    if (missing.length) return askRemoveMissingFolders(missing);
-    return render();
+    if (btn.disabled) return;
+    const label = btn.querySelector('span'), oldText = label?.textContent;
+    btn.disabled = true;
+    if (label) label.textContent = '刷新中…';
+    try {
+      state.randomRefresh = true;
+      const r = await api('/api/library/refresh', { method: 'POST', body: {} });
+      await bootstrap();
+      const notes = [];
+      if (r.added) notes.push(`新增 ${r.added} 部`);
+      if (r.updated) notes.push(`更新 ${r.updated} 部`);
+      if (r.restored) notes.push(`恢复 ${r.restored} 部`);
+      if (r.lost) notes.push(`失联 ${r.lost} 部（已隐藏，可在设置页清理）`);
+      if (r.errors?.length) {
+        notes.push(`${r.errors.length} 个书库扫描失败`);
+        console.warn('书库刷新错误', r.errors);
+      }
+      toast(notes.length ? `书库刷新：${notes.join('，')}` : '书库已是最新');
+      const missing = (state.boot?.folders || []).filter(f => !f.exists);
+      if (missing.length) { await render(); return askRemoveMissingFolders(missing); }
+      await render();
+      await offerDuplicateCleanup();
+    } catch (e) {
+      toast('刷新失败：' + e.message);
+    } finally {
+      btn.disabled = false;
+      if (label) label.textContent = oldText || '刷新';
+    }
   }
   if (btn.id === 'sortBtn') return openSortMenu();
   if (btn.id === 'reroll') { state.randomPoolIds = (await api('/api/comics?sort=random')).items.filter(c => !c.lost).slice(0, 12).map(c => c.id); return render(); }
@@ -1670,6 +2093,7 @@ document.addEventListener('click', async e => {
   }
   if (btn.id === 'sameTag') return go('tag', { tag: state.detail.tags[0] });
   if (btn.id === 'importMeta') return importMeta();
+  if (btn.id === 'fetchMeta') return fetchMeta();
   if (btn.id === 'saveName') { await api('/api/user', { method: 'POST', body: { name: $('#setName').value.trim() || '本地用户' } }); await bootstrap(); return toast('已保存'); }
   if (btn.id === 'setHotkey') { hotkeyCapture = true; return renderHotkeySetting(); }
   if (btn.id === 'hotkeyDefault') { hotkeyCapture = false; return saveAutoHotkey(DEFAULT_AUTO_HOTKEY); }
@@ -1677,6 +2101,28 @@ document.addEventListener('click', async e => {
   if (btn.id === 'saveSettings') {
     await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim(), perRow: Number($('#setPerRow').value) } });
     await bootstrap(); return toast('设置已保存');
+  }
+  if (btn.id === 'batchFetchBtn') return startBatchFetch();
+  if (btn.id === 'dupScanBtn') {
+    toast('正在扫描书库中的重复作品…');
+    await offerDuplicateCleanup(); await bootstrap(); renderNav(); return refreshDupStatus();
+  }
+  if (btn.id === 'dupOpenBtn') {
+    try { await api('/api/duplicates/open', { method: 'POST', body: {} }); }
+    catch (e) { toast(e.message); }
+    return;
+  }
+  if (btn.id === 'purgeLostBtn') {
+    const n = state.boot?.stats?.lost ?? 0;
+    if (!n) return toast('当前没有失联作品');
+    const ok = await askConfirm('清理失联记录', `将永久移除 <b>${n}</b> 部失联作品的记录（评分、书评、收藏、进度一并删除）。本地文件夹已不存在，此操作不可撤销。`, '确认清理');
+    if (!ok) return;
+    try {
+      const r = await api('/api/comics/purge-lost', { method: 'POST', body: { all: true } });
+      await bootstrap(); renderNav(); refreshDupStatus();
+      toast(`已清理 ${r.removed} 部失联记录`);
+    } catch (e) { toast(e.message); }
+    return;
   }
 });
 function importMeta() {
@@ -1690,6 +2136,73 @@ function importMeta() {
       closeModal(); await render(); toast('元数据已导入');
     } catch (e) { toast(e.message); }
   };
+}
+async function fetchMeta() {
+  const c = state.detail;
+  if (!c?.code) return toast('请先填写禁漫号');
+  const btn = $('#fetchMeta');
+  if (btn) { btn.disabled = true; btn.textContent = '抓取中…'; }
+  try {
+    const r = await api('/api/comics/' + encodeURIComponent(c.id) + '/fetch-metadata', { method: 'POST', body: {} });
+    state.detail = r;
+    await render();
+    toast('已从禁漫天堂更新元数据');
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '从禁漫天堂抓取'; }
+  }
+}
+
+/* ---------------- 设置页：批量抓取元数据 ---------------- */
+let batchPollTimer = null;
+function paintBatchStatus(s) {
+  const p = $('#batchPending'), el = $('#batchStatus'), btn = $('#batchFetchBtn');
+  if (p) p.textContent = s.pending;
+  if (el) {
+    el.textContent = s.running
+      ? `抓取中：${s.done}/${s.total} 部（成功 ${s.updated}，失败 ${s.failed}）`
+      : (s.done
+        ? `上次完成：共 ${s.total} 部，成功 ${s.updated}，失败 ${s.failed}；待抓取 ${s.pending} 部${s.failed && s.errors?.length ? '；失败：' + s.errors.map(x => x.title || x.code).join('、') : ''}`
+        : `待抓取 ${s.pending} 部`);
+  }
+  if (btn) { btn.disabled = !!s.running; btn.textContent = s.running ? '抓取中…' : '开始批量抓取'; }
+}
+async function refreshBatchStatus() {
+  try { paintBatchStatus(await api('/api/metadata/batch-status')); } catch (_) { /* 设置页状态非关键 */ }
+}
+function stopBatchPoll() { if (batchPollTimer) { clearInterval(batchPollTimer); batchPollTimer = null; } }
+async function pollBatchFetch() {
+  if (state.view !== 'settings') return stopBatchPoll();
+  const s = await api('/api/metadata/batch-status').catch(() => null);
+  if (!s) return;
+  paintBatchStatus(s);
+  if (!s.running) {
+    stopBatchPoll();
+    toast(`批量抓取完成：成功 ${s.updated} 部，失败 ${s.failed} 部`);
+  }
+}
+async function startBatchFetch() {
+  try {
+    const r = await api('/api/metadata/batch-fetch', { method: 'POST', body: {} });
+    toast(r.started ? `开始抓取 ${r.total} 部` : r.message);
+    if (r.started) {
+      paintBatchStatus({ running: true, total: r.total, done: 0, updated: 0, failed: 0, pending: r.total, errors: [] });
+      stopBatchPoll();
+      batchPollTimer = setInterval(pollBatchFetch, 1200);
+    } else refreshBatchStatus();
+  } catch (e) { toast(e.message); refreshBatchStatus(); }
+}
+async function refreshDupStatus() {
+  try {
+    // 纯内存计数；全盘扫描只在用户点「检测并处理重复」时执行，进设置页不再卡。
+    const r = await api('/api/duplicates/status');
+    const p = $('#dupPendingCount'), m = $('#dupMovedCount');
+    if (p) p.textContent = r.scanned ? r.pendingCount : '点击检测';
+    if (m) m.textContent = r.count;
+  } catch (_) { /* 设置页状态非关键 */ }
+  const lc = $('#lostCount');
+  if (lc) lc.textContent = state.boot?.stats?.lost ?? 0;
 }
 document.addEventListener('change', async e => {
   if (e.target.id === 'moveTargetSel') { state.moveTarget = e.target.value; return; }
