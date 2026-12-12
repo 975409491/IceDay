@@ -1,4 +1,4 @@
-/* ChasteStorage v0.16 — 原生前端 */
+/* ChasteStorage v0.17 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -74,7 +74,7 @@ function renderNav() {
       (group ? `<button class="nav-expand ${state.expanded[group] ? 'open' : ''}" data-expand="${group}" title="展开/收起">›</button>` : '') +
       extra + '</div>';
   };
-  const subs = (group, html) => state.expanded[group] ? `<div class="nav-subs">${html}</div>` : '';
+  const subs = (group, html) => state.expanded[group] ? `<div class="nav-subs nav-subs-${group}">${html}</div>` : '';
   const folderItems = folders.length ? folders.map(f =>
     `<button class="nav-item nav-sub ${state.view === 'folder' && state.folderPath === f.path ? 'active' : ''}" data-folder="${esc(f.path)}" title="${esc(f.path)}">${ic.folder}<span>${esc(f.name)}</span><span class="badge">${f.count}</span></button>`).join('')
     : '<div class="nav-empty">尚未添加书库</div>';
@@ -84,8 +84,9 @@ function renderNav() {
   $('#navMain').innerHTML =
     big('home', '首页', ic.home, '') +
     big('library', '本地库', ic.lib, b.stats.comics || 0) + subs('library', folderItems) +
-    big('favorites', '收藏夹', ic.fav, b.stats.favorites || 0, '<button class="nav-plus" data-addcollection title="新建收藏夹">+</button>') + subs('favorites', collItems) +
-    big('recycle', '回收站', ic.trash, b.stats.recycleCount ?? b.stats.lost ?? 0);
+    big('favorites', '收藏夹', ic.fav, b.stats.favorites || 0, '<button class="nav-plus" data-addcollection title="新建收藏夹">+</button>') + subs('favorites', collItems);
+  const recycleCount = b.stats.recycleCount ?? b.stats.lost ?? 0;
+  $('#recycleSlot').innerHTML = `<button class="nav-item" data-view="recycle">${ic.trash}<span>回收站</span>${recycleCount ? `<span class="badge">${recycleCount}</span>` : ''}</button>`;
   document.querySelectorAll('.nav-item[data-view]').forEach(el => el.classList.toggle('active', el.dataset.view === state.view));
 }
 function renderTags() {
@@ -119,7 +120,11 @@ async function render() {
     if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
     else if (v === 'recycle') { state.recycle = await api('/api/recycle'); content.innerHTML = viewRecycle(); }
     else if (v === 'detail') { state.detail = await api('/api/comics/' + encodeURIComponent(state.comicId)); content.innerHTML = viewDetail(); }
-    else if (v === 'profile' || v === 'settings') { state.profile = await api('/api/profile'); content.innerHTML = v === 'profile' ? viewProfile() : viewSettings(); }
+    else if (v === 'profile' || v === 'settings') {
+      state.profile = await api('/api/profile');
+      content.innerHTML = v === 'profile' ? viewProfile() : viewSettings();
+      if (v === 'settings') paintColorPicker();
+    }
     else {
       const params = new URLSearchParams({ sort: state.sort });
       if (state.q) params.set('q', state.q);
@@ -157,16 +162,15 @@ function card(c) {
     <div class="card-sub">${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
 }
-/** 网格列数：列表够长时固定为「每行本数」；不足一行则按实际数量铺满，避免右侧空白。
- *  单个卡片有最大宽度上限，防止分组只有一两部时封面被拉得过大。 */
-function gridOpen(list) {
+/** 网格列数始终等于设置里的「每行本数」，作品数量不影响封面大小。
+ *  单个卡片有最大宽度上限，防止每行本数很少时封面被拉得过大。 */
+function gridOpen() {
   const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
-  const n = Math.max(1, Math.min(list.length, per));
-  return `<div class="grid" style="--cols:${n};max-width:${n * 480 + (n - 1) * 20}px">`;
+  return `<div class="grid" style="--cols:${per};max-width:${per * 480 + (per - 1) * 20}px">`;
 }
 function section(title, list, extra = '') {
   if (!list?.length) return '';
-  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen(list)}${list.map(card).join('')}</div></div>`;
+  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen()}${list.map(card).join('')}</div></div>`;
 }
 function viewHome() {
   const h = state.home;
@@ -184,9 +188,11 @@ function viewGrid() {
   if (state.q) sub.push('关键词「' + state.q + '」');
   sub.push(state.total + ' 部作品');
   const body = state.comics.length
-    ? `${gridOpen(state.comics)}${state.comics.map(card).join('')}</div>`
+    ? `${gridOpen()}${state.comics.map(card).join('')}</div>`
     : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
-  return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${body}`;
+  const tip = (state.view === 'favorites' || state.view === 'collection') && (state.boot?.collections || []).length > 1
+    ? '<div class="hint" style="margin:0 0 10px">长按卡片约 0.1 秒后拖到左侧收藏夹即可移动；也可用右上角「移动」批量操作。</div>' : '';
+  return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${tip}${body}`;
 }
 function viewRecycle() {
   const r = state.recycle;
@@ -295,7 +301,7 @@ function promptModal(title, label, value, onOk) {
 }
 
 /* ---------------- 添加（系统原生选择器） ---------------- */
-function closeMenus() { document.querySelectorAll('.menu,.add-menu,.fav-menu').forEach(x => x.remove()); }
+function closeMenus() { document.querySelectorAll('.menu,.add-menu,.fav-menu,.reader-menu').forEach(x => x.remove()); }
 function openAddMenu() {
   closeMenus();
   const m = document.createElement('div');
@@ -559,13 +565,25 @@ function startCardDrag(d) {
   const c = knownComic(d.id);
   const ghost = document.createElement('div');
   ghost.className = 'drag-ghost';
-  ghost.innerHTML = `${ic.fav}<span>${esc(c?.title || '')}</span>`;
+  ghost.innerHTML = `${ic.fav}<span>${esc(c?.title || '')}</span><em>松手放到左侧收藏夹</em>`;
   document.body.appendChild(ghost);
   d.ghost = ghost;
+  document.body.classList.add('card-dragging');
   $('.sidebar').classList.remove('collapsed');
   state.expanded.favorites = true;
   renderNav();
   Object.assign(ghost.style, { left: (d.x + 14) + 'px', top: (d.y + 14) + 'px' });
+  if ((state.boot?.collections || []).length < 2) toast('先点侧栏「收藏夹」旁的 + 新建一个收藏夹');
+}
+function cancelCardDrag() {
+  const d = cardDrag;
+  if (!d) return;
+  clearTimeout(d.timer); cardDrag = null;
+  if (!d.active) return;
+  d.ghost?.remove();
+  document.body.classList.remove('card-dragging');
+  document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
+  setTimeout(() => { suppressClick = false; }, 90);
 }
 async function applyCardDrag(id, collectionId) {
   const c = knownComic(id);
@@ -583,19 +601,26 @@ document.addEventListener('mousedown', e => {
   const card = e.target.closest('.card[data-read]');
   if (!card) return;
   const d = { id: card.dataset.read, x: e.clientX, y: e.clientY, active: false, target: '' };
-  d.timer = setTimeout(() => startCardDrag(d), 400);
+  d.timer = setTimeout(() => startCardDrag(d), 100);
   cardDrag = d;
 });
 document.addEventListener('mousemove', e => {
   const d = cardDrag;
   if (!d) return;
   if (!d.active) {
-    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 6) { clearTimeout(d.timer); cardDrag = null; }
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 14) { clearTimeout(d.timer); cardDrag = null; }
     return;
   }
+  if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8) d.moved = true;
   Object.assign(d.ghost.style, { left: (e.clientX + 14) + 'px', top: (e.clientY + 14) + 'px' });
   document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
-  const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-collection]');
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  let el = under?.closest('[data-collection]');
+  if (!el && under?.closest('.nav-subs-favorites')) {
+    const items = [...document.querySelectorAll('.nav-subs-favorites [data-collection]')];
+    for (const x of items) if (!el || Math.abs(x.getBoundingClientRect().top + x.getBoundingClientRect().height / 2 - e.clientY)
+      < Math.abs(el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2 - e.clientY)) el = x;
+  }
   if (el) { el.classList.add('drop-target'); d.target = el.dataset.collection; }
   else d.target = '';
 });
@@ -605,11 +630,16 @@ document.addEventListener('mouseup', () => {
   clearTimeout(d.timer); cardDrag = null;
   if (!d.active) return;
   d.ghost?.remove();
+  document.body.classList.remove('card-dragging');
   document.querySelectorAll('.drop-target').forEach(x => x.classList.remove('drop-target'));
   const target = d.target;
+  // 0.1 秒很短：若只是按住后原地松手（没真正拖动），仍按普通点击处理，避免吃掉「打开阅读」
+  if (!d.moved && !target) { suppressClick = false; return; }
   setTimeout(() => { suppressClick = false; }, 90);
   if (target) applyCardDrag(d.id, target);
 });
+document.addEventListener('dragstart', e => { if (cardDrag) e.preventDefault(); });
+window.addEventListener('blur', cancelCardDrag);
 
 /* 左键按住框选 */
 let boxSel = null, suppressClick = false;
@@ -648,6 +678,103 @@ document.addEventListener('mouseup', () => {
   boxSel = null;
 });
 
+/* ---------------- 阅读背景颜色与方案 ---------------- */
+const DEFAULT_READER_BG = '#1c1c1c';
+const BG_PRESETS = [['#1c1c1c', '默认'], ['#000000', '纯黑'], ['#333333', '深灰'], ['#ffffff', '纯白'],
+  ['#f5f5f5', '浅灰'], ['#f7ecd9', '米黄'], ['#dfe9d5', '浅绿'], ['#1f2a33', '藏青']];
+function hsvToRgb(h, s, v) {
+  const c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c;
+  const seg = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]][Math.floor(h / 60) % 6];
+  return seg.map(n => Math.round((n + m) * 255));
+}
+function hsvToHex(h, s, v) {
+  return '#' + hsvToRgb(h, s, v).map(n => n.toString(16).padStart(2, '0')).join('');
+}
+function hexToHsv(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255, g = parseInt(hex.slice(3, 5), 16) / 255, b = parseInt(hex.slice(5, 7), 16) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let h = 0;
+  if (d) h = max === r ? 60 * (((g - b) / d) % 6) : max === g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
+  if (h < 0) h += 360;
+  return { h, s: max ? d / max : 0, v: max };
+}
+function currentBg() {
+  const s = state.boot.settings;
+  return s.readerBgEnabled && /^#[0-9a-f]{6}$/i.test(s.readerBg || '') ? s.readerBg : DEFAULT_READER_BG;
+}
+function applyReaderBg() { const st = $('#rStage'); if (st) st.style.background = currentBg(); }
+let bgHSV = hexToHsv(DEFAULT_READER_BG), bgSaveTimer = null;
+function paintColorPicker() {
+  const hex = currentBg();
+  bgHSV = hexToHsv(hex);
+  const a = (bgHSV.h - 90) * Math.PI / 180;
+  const dot = $('#cpDot');
+  if (dot) { dot.style.left = (50 + bgHSV.s * 50 * Math.cos(a)) + '%'; dot.style.top = (50 + bgHSV.s * 50 * Math.sin(a)) + '%'; }
+  const bar = $('#cpValue');
+  if (bar) bar.style.background = `linear-gradient(to right,#000,${hsvToHex(bgHSV.h, bgHSV.s, 1)})`;
+  const handle = $('#cpHandle'); if (handle) handle.style.left = (bgHSV.v * 100) + '%';
+  const prev = $('#cpPreview'); if (prev) prev.style.background = hex;
+  const inp = $('#cpHex'); if (inp && document.activeElement !== inp) inp.value = hex.toUpperCase();
+}
+function persistReaderBg() {
+  clearTimeout(bgSaveTimer);
+  bgSaveTimer = setTimeout(() => {
+    const s = state.boot.settings;
+    api('/api/settings', { method: 'POST', body: { readerBg: s.readerBg, readerBgEnabled: s.readerBgEnabled, readerThemeId: s.readerThemeId } })
+      .catch(e => toast(e.message));
+  }, 220);
+}
+function setReaderColor(hex) {
+  hex = String(hex || '').toLowerCase();
+  if (!/^#[0-9a-f]{6}$/.test(hex)) return;
+  Object.assign(state.boot.settings, { readerBg: hex, readerBgEnabled: true, readerThemeId: '' });
+  const on = $('#setReaderBgOn'); if (on) on.checked = true;
+  paintColorPicker(); applyReaderBg();
+  document.querySelectorAll('.theme-chip').forEach(x => x.classList.remove('active'));
+  persistReaderBg();
+}
+function themeChips() {
+  const list = state.boot.readerThemes || [], active = state.boot.settings.readerThemeId;
+  return list.length ? list.map(t =>
+    `<button class="theme-chip ${active === t.id ? 'active' : ''}" data-applytheme="${esc(t.id)}" title="应用方案"><span class="theme-swatch" style="background:${esc(t.color)}"></span><span>${esc(t.name)}</span><span class="theme-del" data-deltheme="${esc(t.id)}" title="删除方案">×</span></button>`).join('')
+    : '<span class="hint">还没有保存的方案，选好颜色后输入名称保存即可</span>';
+}
+async function applyReaderTheme(id) {
+  try {
+    const r = await api('/api/reader-themes/apply', { method: 'POST', body: { id } });
+    state.boot.settings = r.settings;
+    const on = $('#setReaderBgOn'); if (on) on.checked = true;
+    paintColorPicker(); applyReaderBg();
+    const list = $('#themeList'); if (list) list.innerHTML = themeChips();
+    closeMenus();
+    toast('已应用「' + ((state.boot.readerThemes || []).find(t => t.id === id)?.name || '') + '」背景');
+  } catch (e) { toast(e.message); }
+}
+let cpDrag = null;
+function updateFromPicker(e) {
+  if (!cpDrag) return;
+  if (cpDrag.kind === 'wheel') {
+    const r = $('#cpWheel').getBoundingClientRect(), R = r.width / 2;
+    const dx = e.clientX - (r.left + R), dy = e.clientY - (r.top + R);
+    const s = Math.min(1, Math.hypot(dx, dy) / R);
+    const h = (Math.atan2(dy, dx) * 180 / Math.PI + 90 + 360) % 360;
+    setReaderColor(hsvToHex(h, s, bgHSV.v));
+  } else {
+    const r = $('#cpValue').getBoundingClientRect();
+    const v = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    setReaderColor(hsvToHex(bgHSV.h, bgHSV.s, v));
+  }
+}
+document.addEventListener('mousedown', e => {
+  const wheel = e.target.closest('#cpWheel'), bar = e.target.closest('#cpValue');
+  if (!wheel && !bar) return;
+  e.preventDefault();
+  cpDrag = { kind: wheel ? 'wheel' : 'value' };
+  updateFromPicker(e);
+});
+document.addEventListener('mousemove', e => { if (cpDrag) updateFromPicker(e); });
+document.addEventListener('mouseup', () => { cpDrag = null; });
+
 /* ---------------- 设置 / 标签 / 排序 ---------------- */
 function viewSettings() {
   const s = state.boot.settings;
@@ -655,6 +782,20 @@ function viewSettings() {
   <div class="form-row"><label>显示名称</label><input type="text" id="setName" value="${esc(state.profile.user.name)}"><button class="btn small" id="saveName">保存</button></div>
   <div class="form-row"><label>每行本数</label><select id="setPerRow">${Array.from({length:11},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===(Number(s.perRow)||8)?'selected':''}>${n} 本</option>`).join('')}</select>
     <span class="hint" style="margin:0">选择后立即生效；封面等比缩放，默认 8 本</span></div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>阅读背景颜色</h2>
+    <label class="opt-row"><input type="checkbox" id="setReaderBgOn" ${s.readerBgEnabled ? 'checked' : ''}>自定义阅读背景（关闭时使用默认深色）</label>
+    <div class="color-picker">
+      <div class="cp-wheel" id="cpWheel"><span class="cp-dot" id="cpDot"></span></div>
+      <div class="cp-preview" id="cpPreview"></div>
+      <div class="cp-value" id="cpValue"><span class="cp-handle" id="cpHandle"></span></div>
+      <div class="cp-hexrow"><input type="text" id="cpHex" maxlength="7" spellcheck="false" value="${esc(currentBg().toUpperCase())}"><span class="hint" style="margin:0;white-space:nowrap">可输入 #RRGGBB</span></div>
+    </div>
+    <div class="cp-presets">${BG_PRESETS.map(([c, n]) => `<button class="cp-preset" data-preset="${c}" title="${esc(n)}"><span style="background:${c}"></span>${esc(n)}</button>`).join('')}</div>
+    <div class="form-row" style="margin-top:16px"><label>方案名称</label><input type="text" id="themeName" placeholder="给当前背景起个名字"><button class="btn small" id="saveTheme">保存当前方案</button></div>
+    <div class="theme-list" id="themeList">${themeChips()}</div>
+  </div>
+  <div class="detail-sep"></div>
   <label class="opt-row"><input type="checkbox" id="setOnline" ${s.onlineMetadata ? 'checked' : ''}>默认启用在线元数据（添加书库时仍可单独选择）</label>
   <div class="form-row"><label>站点地址</label><input type="text" id="setBase" value="${esc(s.metadataBaseUrl || 'https://18comic.vip')}"></div>
   <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
@@ -663,7 +804,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.16 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.17 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -682,7 +823,7 @@ async function openReader(id, page = 0) {
   reader = { comic: c, index: Math.min(page, c.pageUrls.length - 1) };
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
-    <span class="rspacer"></span><span id="rCount"></span><button id="rFit">适应宽度</button></div>
+    <span class="rspacer"></span><span id="rCount"></span><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
     <div class="reader-stage" id="rStage"><img id="rImg" alt=""><div class="reader-hit left" id="rLeft"></div><div class="reader-hit right" id="rRight"></div></div>
     <div class="reader-foot"><span>← → 翻页 · Esc 退出</span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
   $('#rBack').onclick = closeReader;
@@ -693,6 +834,17 @@ async function openReader(id, page = 0) {
     $('#rFit').textContent = s.classList.contains('fit') ? '适应屏幕' : '适应宽度';
   };
   show(reader.index);
+  applyReaderBg();
+}
+function openReaderBgMenu() {
+  closeMenus();
+  const s = state.boot.settings, themes = state.boot.readerThemes || [];
+  const m = document.createElement('div');
+  m.className = 'reader-menu';
+  m.innerHTML = `<button id="rBgDefault" class="${!s.readerBgEnabled ? 'active' : ''}"><span class="sw" style="background:${DEFAULT_READER_BG}"></span>默认深色</button>` +
+    themes.map(t => `<button data-readertheme="${esc(t.id)}" class="${s.readerThemeId === t.id ? 'active' : ''}"><span class="sw" style="background:${esc(t.color)}"></span>${esc(t.name)}</button>`).join('') +
+    (themes.length ? '' : '<button style="color:#888" disabled>暂无保存的方案</button>');
+  $('#reader').appendChild(m);
 }
 function show(i) {
   if (!reader) return;
@@ -715,7 +867,7 @@ function closeReader() {
 document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
-  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection]');
+  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
@@ -740,6 +892,28 @@ document.addEventListener('click', async e => {
   if (d.collection) { state.expanded.favorites = true; return go('collection', { collectionId: d.collection }); }
   if (d.back) return go('library');
   if (d.read) return openReader(d.read).catch(x => toast(x.message));
+  if (d.preset) return setReaderColor(d.preset);
+  if (d.deltheme) {
+    const r = await api('/api/reader-themes?id=' + encodeURIComponent(d.deltheme), { method: 'DELETE' });
+    state.boot.readerThemes = r.themes; state.boot.settings.readerThemeId = '';
+    $('#themeList').innerHTML = themeChips(); return toast('方案已删除');
+  }
+  if (d.applytheme || d.readertheme) return applyReaderTheme(d.applytheme || d.readertheme);
+  if (btn.id === 'saveTheme') {
+    const name = $('#themeName').value.trim(); if (!name) return toast('请输入方案名称');
+    try {
+      const r = await api('/api/reader-themes', { method: 'POST', body: { name, color: currentBg() } });
+      state.boot.readerThemes = r.themes;
+      await applyReaderTheme(r.theme.id);
+      $('#themeName').value = '';
+      return toast('方案「' + name + '」已保存');
+    } catch (err) { return toast(err.message); }
+  }
+  if (btn.id === 'rBg') return openReaderBgMenu();
+  if (btn.id === 'rBgDefault') {
+    state.boot.settings.readerBgEnabled = false; state.boot.settings.readerThemeId = '';
+    applyReaderBg(); closeMenus(); persistReaderBg(); return toast('已恢复默认背景');
+  }
   if (d.detail) return go('detail', { comicId: d.detail });
   if (d.delcomic) return deleteComic(d.delcomic);
   if (d.restore) return restoreRecycle([d.restore]);
@@ -824,6 +998,16 @@ function importMeta() {
 }
 document.addEventListener('change', async e => {
   if (e.target.id === 'moveTargetSel') { state.moveTarget = e.target.value; return; }
+  if (e.target.id === 'setReaderBgOn') {
+    state.boot.settings.readerBgEnabled = e.target.checked; state.boot.settings.readerThemeId = '';
+    paintColorPicker(); applyReaderBg(); $('#themeList').innerHTML = themeChips(); persistReaderBg(); return;
+  }
+  if (e.target.id === 'cpHex') {
+    let v = e.target.value.trim(); if (v && !v.startsWith('#')) v = '#' + v;
+    if (/^#[0-9a-f]{6}$/i.test(v)) setReaderColor(v);
+    else { toast('颜色格式应为 #RRGGBB'); e.target.value = currentBg().toUpperCase(); }
+    return;
+  }
   if (e.target.id !== 'setPerRow') return;
   try {
     await api('/api/settings', { method: 'POST', body: { perRow: Number(e.target.value) } });
