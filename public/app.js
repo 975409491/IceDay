@@ -1,4 +1,4 @@
-/* ChasteStorage v0.11 — 原生前端 */
+/* ChasteStorage v0.12 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -29,7 +29,8 @@ const ic = {
 const state = {
   view: 'home', tag: '', comicId: '', q: '', sort: 'added',
   boot: null, home: null, comics: [], total: 0, detail: null, profile: null,
-  showAllTags: false, sidebar: false
+  showAllTags: false, sidebar: false,
+  selectMode: false, selected: new Set(), randomRefresh: false, randomPool: null
 };
 
 /* ---------------- bootstrap / navigation ---------------- */
@@ -37,7 +38,7 @@ async function bootstrap() {
   state.boot = await api('/api/bootstrap');
   const name = state.boot.user.name || '本地用户';
   $('#avatar').textContent = name.slice(0, 1).toUpperCase();
-  applyHash(); renderNav(); renderTags();
+  applyPerRow(); applyHash(); renderNav(); renderTags();
   await render();
 }
 function applyHash() {
@@ -76,12 +77,27 @@ function renderTags() {
     : '<span class="tag-empty">暂无标签</span>';
 }
 
+/** 每行本数决定列数与封面大小：列数少 → 卡片宽 → 封面按比例放大。 */
+function applyPerRow() {
+  const n = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  document.documentElement.style.setProperty('--cols', n);
+}
+/** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
+async function loadHome() {
+  const h = await api('/api/home');
+  // 随机池只在「刷新 / 换一批」时重新抽取；改本数时只从同一批里取前 N 部
+  if (!state.randomRefresh && state.randomPool?.length) h.random = state.randomPool;
+  state.randomPool = h.random;
+  const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  h.random = h.random.slice(0, per);
+  state.home = h; state.randomRefresh = false;
+}
 async function render() {
   const v = state.view;
   const content = $('#content');
   if (v !== 'reader') closeReader();
   try {
-    if (v === 'home') { state.home = await api('/api/home'); content.innerHTML = viewHome(); }
+    if (v === 'home') { await loadHome(); content.innerHTML = viewHome(); }
     else if (v === 'detail') { state.detail = await api('/api/comics/' + encodeURIComponent(state.comicId)); content.innerHTML = viewDetail(); }
     else if (v === 'profile' || v === 'settings') { state.profile = await api('/api/profile'); content.innerHTML = v === 'profile' ? viewProfile() : viewSettings(); }
     else {
@@ -95,21 +111,36 @@ async function render() {
     }
   } catch (e) { content.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
   content.scrollTop = 0;
+  $('#content').classList.toggle('select-mode', state.selectMode);
+  $('#manageBtn').classList.toggle('active-mode', state.selectMode);
+  if (state.selectMode) content.insertAdjacentHTML('afterbegin', deleteBar());
   renderTags();
 }
 
 function card(c) {
-  const sub = [c.tags?.[0] || '', c.favorite ? '<span class="fav">★</span>' : ''].filter(Boolean).join(' · ');
-  return `<div class="card" data-read="${c.id}">
+  const sub = c.tags?.[0] || '';
+  const sel = state.selectMode;
+  const attrs = sel ? `data-sel="${c.id}"` : `data-read="${c.id}"`;
+  return `<div class="card ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" ${attrs}>
     <div class="card-cover">${c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>'}
-      <button class="card-detail" data-detail="${c.id}">详情</button></div>
+      ${sel ? `<span class="select-dot ${state.selected.has(c.id) ? 'on' : ''}"></span>`
+        : `<button class="card-fav ${c.favorite ? 'on' : ''}" data-fav="${c.id}" title="${c.favorite ? '取消收藏' : '收藏'}">${c.favorite ? '♥' : '♡'}</button>
+      <button class="card-del" data-delcomic="${c.id}" title="删除作品">×</button>
+      <button class="card-detail" data-detail="${c.id}">详情</button>`}</div>
     <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
-    <div class="card-sub">${sub || '&nbsp;'}</div>
+    <div class="card-sub">${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
+}
+/** 网格列数：列表够长时固定为「每行本数」；不足一行则按实际数量铺满，避免右侧空白。
+ *  单个卡片有最大宽度上限，防止分组只有一两部时封面被拉得过大。 */
+function gridOpen(list) {
+  const per = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
+  const n = Math.max(1, Math.min(list.length, per));
+  return `<div class="grid" style="--cols:${n};max-width:${n * 480 + (n - 1) * 20}px">`;
 }
 function section(title, list, extra = '') {
   if (!list?.length) return '';
-  return `<div class="section"><h2>${title}${extra}</h2><div class="grid">${list.map(card).join('')}</div></div>`;
+  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen(list)}${list.map(card).join('')}</div></div>`;
 }
 function viewHome() {
   const h = state.home;
@@ -125,7 +156,7 @@ function viewGrid() {
   if (state.q) sub.push('关键词「' + state.q + '」');
   sub.push(state.total + ' 部作品');
   const body = state.comics.length
-    ? `<div class="grid">${state.comics.map(card).join('')}</div>`
+    ? `${gridOpen(state.comics)}${state.comics.map(card).join('')}</div>`
     : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
   return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${body}`;
 }
@@ -168,6 +199,7 @@ function viewDetail() {
         <button class="btn ${c.favorite ? 'ghost-active' : ''}" data-fav="${c.id}">${c.favorite ? '★ 已收藏' : '☆ 收藏'}</button>
         <button class="btn ${c.liked ? 'ghost-active' : ''}" data-like="${c.id}">${c.liked ? '♥ 已喜欢' : '♡ 喜欢'}</button>
         ${tags.length ? `<button class="btn" id="sameTag">搜同标签作品</button>` : ''}
+        <button class="btn danger" id="delComic">删除作品</button>
       </div>
       ${c.description ? `<div class="description">${esc(c.description)}</div>` : '<div class="description" style="color:#bbb">暂无叙述，可在「导入元数据」或编辑要素里补充。</div>'}
       <div class="meta-line">${esc(dateLine)}</div>
@@ -193,7 +225,11 @@ function modal(title, body, foot, small = false, step = '') {
     <div class="modal-body">${body}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ''}</div>`;
   $('#overlay').hidden = false;
 }
-function closeModal() { $('#overlay').hidden = true; $('#overlay').innerHTML = ''; }
+let pendingConfirm = null;
+function closeModal() {
+  $('#overlay').hidden = true; $('#overlay').innerHTML = '';
+  if (pendingConfirm) { const cancel = pendingConfirm; pendingConfirm = null; cancel(); }
+}
 function promptModal(title, label, value, onOk) {
   modal(title, `<div class="form-row"><label>${label}</label><input type="text" id="promptVal" value="${esc(value || '')}"></div><div class="hint">回车确认，Esc 取消</div>`,
     `<span class="spacer"></span><button class="btn" data-close>取消</button><button class="btn primary" id="promptOk">确定</button>`, true);
@@ -253,7 +289,8 @@ function askDuplicate(n) {
   return new Promise(resolve => {
     modal('名称重复', `<div style="font-size:13px;color:#666;line-height:1.9">检测到 <b style="color:#e07a20">${n}</b> 部漫画的名称与书库中已有作品重复，是否跳过这些文件夹？</div>`,
       `<span class="spacer"></span><button class="btn" id="dupCancel">取消</button><button class="btn" id="dupKeep">仍然添加</button><button class="btn primary" id="dupSkip">跳过重复</button>`, true);
-    const done = v => { closeModal(); resolve(v); };
+    const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
+    pendingConfirm = () => done(null);
     $('#dupSkip').onclick = () => done(true);
     $('#dupKeep').onclick = () => done(false);
     $('#dupCancel').onclick = () => done(null);
@@ -261,11 +298,118 @@ function askDuplicate(n) {
   });
 }
 
+/* ---------------- 删除作品 / 批量删除 ---------------- */
+function confirmDelete(body, label) {
+  return new Promise(resolve => {
+    modal('删除作品', `<div style="font-size:13px;color:#666;line-height:1.9">${body}<br>
+      评分、书评与阅读记录会一并移除；<b>磁盘上的漫画文件夹和图片不会被删除</b>，之后仍可通过「+ 添加」重新加载。</div>`,
+      `<span class="spacer"></span><button class="btn" id="delCancel">取消</button><button class="btn danger-solid" id="delConfirm">${label}</button>`, true);
+    const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
+    pendingConfirm = () => done(false);
+    $('#delCancel').onclick = () => done(false);
+    $('#delConfirm').onclick = () => done(true);
+    document.querySelector('.modal-close').onclick = () => done(false);
+  });
+}
+const askDelete = title => confirmDelete(`确定从书库中移除「<b style="color:#333">${esc(title)}</b>」？`, '删除作品');
+const askDeleteBatch = n => confirmDelete(`确定删除选中的 <b style="color:#d9534f">${n}</b> 部作品？`, `删除 ${n} 部`);
+async function deleteComic(id, title) {
+  try {
+    const c = title ? { title } : await api('/api/comics/' + encodeURIComponent(id));
+    if (!await askDelete(c.title)) return;
+    const r = await api('/api/comics/' + encodeURIComponent(id), { method: 'DELETE' });
+    closeReader();
+    state.selected.delete(id);
+    await bootstrap();
+    if (state.view === 'detail' && state.comicId === id) go('library');
+    else await render();
+    toast(`已移除「${r.title}」，本地文件未改动`);
+  } catch (e) { toast(e.message); }
+}
+function deleteBar() {
+  const n = state.selected.size;
+  return `<div class="delete-bar"><b>删除模式</b><span class="db-hint">按住左键拖拽框选，或点封面右上角的圆圈单独选择</span>
+    <span class="spacer"></span><span class="sel-count">已选 <b id="selCount">${n}</b> 部</span>
+    <button class="btn small" id="selAll">全选</button>
+    <button class="btn small danger-solid" id="delSelected" ${n ? '' : 'disabled'}>删除选中</button>
+    <button class="btn small" id="exitSelect">退出</button></div>`;
+}
+function enterSelectMode() {
+  state.selectMode = true; state.selected.clear();
+  if (['detail', 'settings'].includes(state.view)) go('library'); else render();
+}
+function exitSelectMode() {
+  state.selectMode = false; state.selected.clear(); render();
+}
+function toggleSelect(id) {
+  state.selected.has(id) ? state.selected.delete(id) : state.selected.add(id);
+  updateSelectionUI();
+}
+function updateSelectionUI() {
+  document.querySelectorAll('.card.selectable').forEach(el => {
+    const on = state.selected.has(el.dataset.sel);
+    el.classList.toggle('selected', on);
+    el.querySelector('.select-dot')?.classList.toggle('on', on);
+  });
+  const n = state.selected.size;
+  const c = $('#selCount'), b = $('#delSelected');
+  if (c) c.textContent = n;
+  if (b) { b.disabled = !n; b.textContent = n ? `删除选中 (${n})` : '删除选中'; }
+}
+async function deleteSelected() {
+  const ids = [...state.selected];
+  if (!ids.length || !await askDeleteBatch(ids.length)) return;
+  try {
+    const r = await api('/api/comics/batch-delete', { method: 'POST', body: { ids } });
+    state.selectMode = false; state.selected.clear();
+    await bootstrap();
+    toast(`已移除 ${r.removed} 部作品，本地文件未改动`);
+  } catch (e) { toast(e.message); }
+}
+/* 左键按住框选 */
+let boxSel = null, suppressClick = false;
+document.addEventListener('mousedown', e => {
+  if (!state.selectMode || e.button !== 0 || !e.target.closest('#content')) return;
+  if (e.target.closest('button,input,.delete-bar,#overlay,#reader')) return;
+  boxSel = { x: e.clientX, y: e.clientY, active: false };
+  e.preventDefault();
+});
+document.addEventListener('mousemove', e => {
+  if (!boxSel) return;
+  if (!boxSel.active && Math.hypot(e.clientX - boxSel.x, e.clientY - boxSel.y) > 6) {
+    boxSel.active = true;
+    const d = document.createElement('div'); d.id = 'dragBox'; document.body.appendChild(d);
+  }
+  if (!boxSel.active) return;
+  const r = { l: Math.min(boxSel.x, e.clientX), t: Math.min(boxSel.y, e.clientY),
+    w: Math.abs(e.clientX - boxSel.x), h: Math.abs(e.clientY - boxSel.y) };
+  const d = $('#dragBox');
+  Object.assign(d.style, { left: r.l + 'px', top: r.t + 'px', width: r.w + 'px', height: r.h + 'px' });
+  boxSel.rect = r;
+});
+document.addEventListener('mouseup', () => {
+  if (!boxSel) return;
+  if (boxSel.active) {
+    const r = boxSel.rect;
+    document.querySelectorAll('.card.selectable').forEach(el => {
+      const b = el.getBoundingClientRect();
+      if (b.left < r.l + r.w && b.right > r.l && b.top < r.t + r.h && b.bottom > r.t) state.selected.add(el.dataset.sel);
+    });
+    updateSelectionUI();
+    suppressClick = true;
+    setTimeout(() => suppressClick = false, 60);
+    $('#dragBox')?.remove();
+  }
+  boxSel = null;
+});
+
 /* ---------------- 设置 / 标签 / 排序 ---------------- */
 function viewSettings() {
   const s = state.boot.settings;
   return `<div class="page-head"><h1>设置</h1></div>
   <div class="form-row"><label>显示名称</label><input type="text" id="setName" value="${esc(state.profile.user.name)}"><button class="btn small" id="saveName">保存</button></div>
+  <div class="form-row"><label>每行本数</label><select id="setPerRow">${Array.from({length:11},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===(Number(s.perRow)||8)?'selected':''}>${n} 本</option>`).join('')}</select>
+    <span class="hint" style="margin:0">选择后立即生效；封面等比缩放，默认 8 本</span></div>
   <label class="opt-row"><input type="checkbox" id="setOnline" ${s.onlineMetadata ? 'checked' : ''}>默认启用在线元数据（添加书库时仍可单独选择）</label>
   <div class="form-row"><label>站点地址</label><input type="text" id="setBase" value="${esc(s.metadataBaseUrl || 'https://18comic.vip')}"></div>
   <div class="form-row"><label>搜索路径模板</label><input type="text" id="setPath" value="${esc(s.metadataSearchPath || '/search/photos?search_query={code}')}"></div>
@@ -274,7 +418,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.11 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.12 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -324,7 +468,8 @@ function closeReader() {
 /* ---------------- events ---------------- */
 document.addEventListener('click', async e => {
   const t = e.target;
-  const btn = t.closest('button,[data-read],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back]');
+  if (suppressClick) { suppressClick = false; return; }
+  const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
@@ -332,8 +477,17 @@ document.addEventListener('click', async e => {
   if (d.back) return go('library');
   if (d.read) return openReader(d.read).catch(x => toast(x.message));
   if (d.detail) return go('detail', { comicId: d.detail });
+  if (d.delcomic) return deleteComic(d.delcomic);
+  if (d.sel) return toggleSelect(d.sel);
+  if (btn.id === 'manageBtn') return state.selectMode ? exitSelectMode() : enterSelectMode();
+  if (btn.id === 'exitSelect') return exitSelectMode();
+  if (btn.id === 'selAll') {
+    document.querySelectorAll('.card.selectable').forEach(el => state.selected.add(el.dataset.sel));
+    return updateSelectionUI();
+  }
+  if (btn.id === 'delSelected') return deleteSelected();
   if (d.chapter !== undefined) return openReader(state.detail.id, Number(d.chapter)).catch(x => toast(x.message));
-  if (d.fav) { await api(`/api/comics/${d.fav}/favorite`, { method: 'POST', body: {} }); await bootstrap(); return render(); }
+  if (d.fav) { await api(`/api/comics/${d.fav}/favorite`, { method: 'POST', body: {} }); return bootstrap(); }
   if (d.like) { await api(`/api/comics/${d.like}/like`, { method: 'POST', body: {} }); return render(); }
   if (d.star) { await api(`/api/comics/${state.detail.id}/rate`, { method: 'POST', body: { score: Number(d.star) } }); return render(); }
   if (d.delreview) { await api(`/api/comics/${state.detail.id}/review/${d.delreview}`, { method: 'DELETE' }); return render(); }
@@ -364,11 +518,12 @@ document.addEventListener('click', async e => {
     await api('/api/shelf-tags', { method: 'POST', body: { tag: v } });
     await bootstrap(); toast('标签已添加');
   });
+  if (btn.id === 'delComic') return deleteComic(state.detail.id, state.detail.title);
   if (btn.id === 'addBtn') return openAddMenu();
   if (btn.id === 'avatarBtn') return go('profile');
-  if (btn.id === 'refreshBtn') { await bootstrap(); return render(); }
+  if (btn.id === 'refreshBtn') { state.randomRefresh = true; return bootstrap(); }
   if (btn.id === 'sortBtn') return openSortMenu();
-  if (btn.id === 'reroll') { state.home.random = (await api('/api/comics?sort=random')).items.slice(0, 6); return render(); }
+  if (btn.id === 'reroll') { state.randomPool = (await api('/api/comics?sort=random')).items.slice(0, 12); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
   if (btn.id === 'toggleTags') { state.showAllTags = !state.showAllTags; return render(); }
   if (btn.id === 'jumpReview') { $('#reviewText')?.focus(); $('#reviewText')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
@@ -381,7 +536,7 @@ document.addEventListener('click', async e => {
   if (btn.id === 'importMeta') return importMeta();
   if (btn.id === 'saveName') { await api('/api/user', { method: 'POST', body: { name: $('#setName').value.trim() || '本地用户' } }); await bootstrap(); return toast('已保存'); }
   if (btn.id === 'saveSettings') {
-    await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim() } });
+    await api('/api/settings', { method: 'POST', body: { onlineMetadata: $('#setOnline').checked, metadataBaseUrl: $('#setBase').value.trim(), metadataSearchPath: $('#setPath').value.trim(), perRow: Number($('#setPerRow').value) } });
     await bootstrap(); return toast('设置已保存');
   }
 });
@@ -397,6 +552,13 @@ function importMeta() {
     } catch (e) { toast(e.message); }
   };
 }
+document.addEventListener('change', async e => {
+  if (e.target.id !== 'setPerRow') return;
+  try {
+    await api('/api/settings', { method: 'POST', body: { perRow: Number(e.target.value) } });
+    await bootstrap(); toast('每行本数已更新');
+  } catch (err) { toast(err.message); }
+});
 let searchTimer;
 $('#searchInput').addEventListener('input', e => {
   clearTimeout(searchTimer);
