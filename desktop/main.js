@@ -38,6 +38,46 @@ async function createWindow() {
       e.preventDefault(); win.webContents.reload();
     }
   });
+  // 关闭前先问页面：有没有正在抓取 / 未发表书评 / 阅读中 / 批量操作等，按情况给不同提示。
+  let forceClose = false, closingGuard = false;
+  win.on('close', async e => {
+    if (forceClose) return;
+    e.preventDefault();
+    if (closingGuard) return; // 正在弹确认框，忽略重复的关闭请求
+    closingGuard = true;
+    let reasons = [];
+    try {
+      reasons = await Promise.race([
+        win.webContents.executeJavaScript('window.__iceDayExitState ? window.__iceDayExitState() : []', true),
+        new Promise(r => setTimeout(() => r([]), 1500))
+      ]);
+    } catch (_) { reasons = []; }
+    if (!Array.isArray(reasons)) reasons = [];
+
+    let message, detail = '';
+    if (!reasons.length) {
+      message = '确定要退出 IceDay 吗？';
+    } else if (reasons.length === 1) {
+      message = reasons[0].text + '，是否退出？';
+      detail = reasons[0].detail || '';
+    } else {
+      message = `有 ${reasons.length} 项操作尚未完成，是否退出？`;
+      detail = reasons.map(r => '· ' + r.text).join('\n');
+    }
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['取消', '退出软件'], defaultId: 0, cancelId: 0,
+      title: '退出 IceDay', message, detail
+    }).catch(() => ({ response: 0 }));
+    closingGuard = false;
+    if (response === 1) {
+      // 抓取中退出：先让后端停止后续抓取，已抓到的每部都已落盘。
+      if (reasons.some(r => r && r.key === 'fetch')) {
+        fetch('http://127.0.0.1:' + port + '/api/metadata/batch-cancel', { method: 'POST' }).catch(() => {});
+      }
+      forceClose = true;
+      win.close();
+    }
+  });
   await win.loadURL('http://127.0.0.1:' + port);
 }
 
