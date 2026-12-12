@@ -4,7 +4,31 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { handle, serveMedia, serveThumb } = require('./src/api');
-const { sendJson } = require('./src/util');
+const { sendJson, isUnder } = require('./src/util');
+
+/* 服务只监听 127.0.0.1，但浏览器里任意网页都能向本机端口发请求（CSRF / DNS rebinding），
+ * 而本服务能删除、移动磁盘上的漫画文件夹。这里统一拦住：
+ * Host 必须是本机回环（防恶意域名 rebinding 到 127.0.0.1）；
+ * 带 Origin / Sec-Fetch-Site 的浏览器请求必须是同源（或用户直接打开），null / 跨站一律拒绝。
+ * 桌面端与浏览器模式都是 http://127.0.0.1:port 同源访问，主进程 Node fetch 不带这些头，均不受影响。 */
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+function hostOf(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.startsWith('[')) { const i = s.indexOf(']'); return i < 0 ? s : s.slice(0, i + 1); }
+  return s.split(':')[0];
+}
+function isLocalRequest(req) {
+  if (!LOCAL_HOSTS.has(hostOf(req.headers.host))) return false;
+  const origin = req.headers.origin;
+  if (origin) {
+    if (origin === 'null') return false;
+    try { if (!LOCAL_HOSTS.has(new URL(origin).hostname.toLowerCase())) return false; } catch (_) { return false; }
+  }
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site && !['same-origin', 'none'].includes(site)) return false;
+  return true;
+}
 
 const PORT = Number(process.env.PORT) || 17820;
 const PUBLIC = path.join(__dirname, 'public');
@@ -16,9 +40,11 @@ const MIME = {
 };
 
 function serveStatic(res, pathname) {
-  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  let rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  try { rel = decodeURIComponent(rel); } catch (_) { res.writeHead(400); return res.end('Bad request'); }
   const file = path.join(PUBLIC, rel);
-  if (!file.startsWith(PUBLIC) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+  // 必须用「位于 public 之内」判断，不能用 startsWith：/..%2fpublic-secret 之类会拼出同前缀的兄弟目录。
+  if (!isUnder(file, PUBLIC) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     res.writeHead(404); return res.end('Not found');
   }
   const body = fs.readFileSync(file);
@@ -33,6 +59,7 @@ function serveStatic(res, pathname) {
 function start(port = PORT) {
   const server = http.createServer(async (req, res) => {
     try {
+      if (!isLocalRequest(req)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Forbidden'); }
       const u = new URL(req.url, 'http://localhost');
       if (u.pathname.startsWith('/api/')) return await handle(req, res, u);
       if (u.pathname === '/media') return serveMedia(res, u);
@@ -48,7 +75,7 @@ function start(port = PORT) {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const actual = server.address().port;
-      console.log(`IceDay v0.34 已启动: http://127.0.0.1:${actual}`);
+      console.log(`IceDay v0.35 已启动: http://127.0.0.1:${actual}`);
       resolve({ port: actual, server });
     });
   });
