@@ -79,4 +79,16 @@ function normalizePath(p) {
   return s.replace(/[\\/]+$/, '');
 }
 
-module.exports = { IMAGE_EXT, isImage, idFrom, naturalCompare, uniq, nowISO, sendJson, readBody, normalizePath };
+/** 软件安装目录：绝不能被当作漫画书库扫描，也不能被删除/移入回收站。 */
+const APP_ROOT = path.resolve(__dirname, '..');
+
+/** 判断 p 是否等于 root 或位于 root 之内（大小写不敏感，兼容 win/unix 分隔符）。 */
+function isUnder(p, root) {
+  if (!p || !root) return false;
+  const norm = x => path.resolve(x).toLowerCase().replace(/[\\/]+$/, '');
+  const a = norm(p), b = norm(root);
+  return a === b || a.startsWith(b + path.sep) || a.startsWith(b + '/');
+}
+function isAppDir(p) { return isUnder(p, APP_ROOT); }
+
+module.exports = { IMAGE_EXT, isImage, idFrom, naturalCompare, uniq, nowISO, sendJson, readBody, normalizePath, APP_ROOT, isUnder, isAppDir };
