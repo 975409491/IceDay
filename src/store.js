@@ -17,7 +17,7 @@ const DEFAULT = () => ({
   readerThemes: [],  // 保存的阅读背景方案
   user: { name: '本地用户', avatar: '' },
   settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
-    readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '' },
+    readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5 },
   createdAt: nowISO()
 });
 
