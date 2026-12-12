@@ -11,6 +11,8 @@ let server = null;
 
 app.setName('IceDay');
 Menu.setApplicationMenu(null); // 原生客户端不需要浏览器式菜单
+// 去掉自动化指纹：抓取窗口要过站点的人机验证，不能带 Electron/自动化标识。
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
