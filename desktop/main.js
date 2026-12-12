@@ -3,6 +3,8 @@
 const { app, BrowserWindow, Menu, shell, dialog } = require('electron');
 const path = require('path');
 const { start } = require('../server.js');
+const store = require('../src/store');
+const { applyProxy } = require('../src/proxy');
 
 let win = null;
 let server = null;
@@ -54,22 +56,23 @@ async function createWindow() {
     } catch (_) { reasons = []; }
     if (!Array.isArray(reasons)) reasons = [];
 
-    let message, detail = '';
-    if (!reasons.length) {
-      message = '确定要退出 IceDay 吗？';
-    } else if (reasons.length === 1) {
-      message = reasons[0].text + '，是否退出？';
-      detail = reasons[0].detail || '';
-    } else {
-      message = `有 ${reasons.length} 项操作尚未完成，是否退出？`;
-      detail = reasons.map(r => '· ' + r.text).join('\n');
+    // 正常情况用软件内的确认卡；只有页面已崩溃/重载无法执行脚本时才退回系统弹窗。
+    let confirmed = false;
+    try {
+      confirmed = await win.webContents.executeJavaScript(
+        'window.__iceDayAskExit ? window.__iceDayAskExit(' + JSON.stringify(reasons) + ') : Promise.resolve(true)', true);
+    } catch (_) {
+      const message = !reasons.length ? '确定要退出 IceDay 吗？'
+        : reasons.length === 1 ? reasons[0].text + '，是否退出？'
+          : `有 ${reasons.length} 项操作尚未完成，是否退出？`;
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['取消', '退出软件'], defaultId: 0, cancelId: 0,
+        title: '退出 IceDay', message, detail: reasons.length > 1 ? reasons.map(r => '· ' + r.text).join('\n') : (reasons[0]?.detail || '')
+      }).catch(() => ({ response: 0 }));
+      confirmed = response === 1;
     }
-    const { response } = await dialog.showMessageBox(win, {
-      type: 'question', buttons: ['取消', '退出软件'], defaultId: 0, cancelId: 0,
-      title: '退出 IceDay', message, detail
-    }).catch(() => ({ response: 0 }));
     closingGuard = false;
-    if (response === 1) {
+    if (confirmed) {
       // 抓取中退出：先让后端停止后续抓取，已抓到的每部都已落盘。
       if (reasons.some(r => r && r.key === 'fetch')) {
         fetch('http://127.0.0.1:' + port + '/api/metadata/batch-cancel', { method: 'POST' }).catch(() => {});
@@ -78,7 +81,14 @@ async function createWindow() {
       win.close();
     }
   });
+  // 先加载本地页面：此时默认 session 完全没有代理，127.0.0.1 必定可达。
   await win.loadURL('http://127.0.0.1:' + port);
+  // 页面就绪后再套代理，代理只用于联网抓取。若代理地址不通也不会再让软件打不开
+  // （本地页面已加载完成）；抓取时连接失败由抓取逻辑自己报错处理。
+  try {
+    const applied = await applyProxy(store.settings.proxy);
+    if (applied) console.log('IceDay 网络代理已启用：' + applied);
+  } catch (e) { console.error('应用网络代理失败：' + e.message); }
 }
 
 app.whenReady().then(createWindow).catch(e => {
