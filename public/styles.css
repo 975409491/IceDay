@@ -311,12 +311,13 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .auto-menu{min-width:220px;padding:7px}
 .auto-menu .menu-label{font-size:11px;color:#888;padding:9px 4px 6px}
 .auto-menu .menu-hint{font-size:11px;color:#777;padding:8px 4px 3px;border-top:1px solid #3a3a3a;margin-top:6px}
-.auto-menu .iv-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.auto-menu .iv-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:4px}
 .auto-menu .iv-grid button{display:block;width:auto;text-align:center;padding:6px 0;font-size:12px;background:#333;color:#ddd}
 .auto-menu .iv-grid button:hover{background:#3f3f3f}
 .auto-menu .iv-grid button.active{background:var(--accent);color:#fff}
 .auto-menu .iv-custom{display:flex;gap:6px;margin-top:8px}
-.auto-menu .iv-custom input{flex:1;min-width:0;height:26px;border:1px solid #444;background:#333;color:#eee;border-radius:3px;padding:0 8px;font-size:12px;outline:none}
+.auto-menu .iv-custom input{flex:1;min-width:0;height:26px;border:1px solid #444;background:#333;color:#eee;border-radius:3px;padding:0 8px;font-size:12px;outline:none;appearance:textfield;-moz-appearance:textfield}
+.auto-menu .iv-custom input::-webkit-outer-spin-button,.auto-menu .iv-custom input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
 .auto-menu .iv-custom button{padding:0 12px;background:#3a3a3a;border-radius:3px;color:#ddd;font-size:12px;display:flex;align-items:center;justify-content:center}
 .auto-menu .iv-custom button:hover{background:#484848;color:#fff}
 .habit-menu{min-width:230px;padding:7px}
