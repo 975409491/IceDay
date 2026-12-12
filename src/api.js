@@ -7,6 +7,7 @@ const { scanRoot, browseFolders, collectPages } = require('./scanner');
 const { comicFromEntry, applyMetadata, enrich, parseMetadataHtml } = require('./metadata');
 const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, naturalCompare } = require('./util');
 const { recycleIds, listRecycle, restoreIds, purgeIds, DELETE_DIR } = require('./recycle');
+const { HABITS, HABIT_IDS } = require('./habits');
 
 const previewRoots = new Set();
 
@@ -96,6 +97,7 @@ async function handle(req, res, u) {
       collections: collectionsPayload(),
       shelfTags: store.shelfTags, facets: store.facets(),
       user: store.data.user, settings: store.settings, readerThemes: store.data.readerThemes,
+      readerHabits: HABITS,
       stats: {
         comics: store.comics.length,
         pages: store.comics.reduce((s, c) => s + c.pageCount, 0),
@@ -242,7 +244,7 @@ async function handle(req, res, u) {
     return sendJson(res, 200, purgeIds(ids));
   }
 
-  const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|progress|refresh|shelfTag)$/);
+  const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|progress|refresh|shelfTag|habit)$/);
   if (action && method === 'POST') {
     const c = store.comic(decodeURIComponent(action[1]));
     if (!c) return sendJson(res, 404, { error: '作品不存在' });
@@ -274,6 +276,10 @@ async function handle(req, res, u) {
     } else if (what === 'refresh') {
       const { pages, chapters } = collectPages(c.path);
       if (pages.length) { c.cover = pages[0]; c.pageCount = pages.length; c.chapters = chapters; }
+    } else if (what === 'habit') {
+      const id = String(body.habitId || '').trim();
+      if (id && !HABIT_IDS.has(id)) return sendJson(res, 400, { error: '未知的阅读习惯' });
+      if (id) c.habitId = id; else delete c.habitId;
     } else if (what === 'shelfTag') {
       c.shelfTags = c.shelfTags || [];
       const t = String(body.tag || '').trim();
@@ -396,6 +402,7 @@ async function handle(req, res, u) {
   }
 
   if (p === '/api/settings' && method === 'POST') {
+    if ('defaultHabitId' in body && !HABIT_IDS.has(String(body.defaultHabitId))) return sendJson(res, 400, { error: '未知的阅读习惯' });
     Object.assign(store.settings, body);
     store.save();
     return sendJson(res, 200, { settings: store.settings });
