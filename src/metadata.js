@@ -130,7 +130,7 @@ async function fetchOnline(code, settings = {}) {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
-    const res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (ChasteStorage/0.13)' } });
+    const res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (ChasteStorage/0.14)' } });
     clearTimeout(timer);
     if (!res.ok) return null;
     const html = await res.text();
@@ -138,7 +138,7 @@ async function fetchOnline(code, settings = {}) {
     let target = html;
     if (detail) {
       const durl = new URL(detail[1].replace(/&amp;/g, '&'), base).href;
-      const r2 = await fetch(durl, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (ChasteStorage/0.13)' } });
+      const r2 = await fetch(durl, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (ChasteStorage/0.14)' } });
       if (r2.ok) target = await r2.text();
     }
     return parseMetadataHtml(target, code);
