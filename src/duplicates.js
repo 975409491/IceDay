@@ -614,11 +614,17 @@ function deleteDuplicates(ids) {
   const deleteDir = path.join(__dirname, '..', 'delete');
   fs.mkdirSync(deleteDir, { recursive: true });
   const roots = store.folders.filter(f => !f.isDuplicates && !f.isFailed && !isReservedAppPath(f.path)).map(f => f.path);
-  const deleted = [], failed = [];
+  const deleted = [], removed = [], failed = [];
   for (const c of store.comics.filter(x => x.inDuplicates && wanted.has(String(x.id)))) {
     try {
       const src = c.path;
-      if (!src || !fs.existsSync(src) || !fs.statSync(src).isDirectory()) throw new Error('检视库里的文件夹已不存在');
+      // 用户主动删除的「纯影子记录」：没有自己的文件夹（或文件夹已不在磁盘），
+      // 没有可移进回收站的实体，只移除软件内这条记录，并在结果清单里回报，绝不静默跳过。
+      if (!src || !fs.existsSync(src) || !fs.statSync(src).isDirectory()) {
+        store.removeComics([c.id]);
+        removed.push({ id: c.id, title: c.title });
+        continue;
+      }
       const dest = uniqueDest(path.join(deleteDir, path.basename(src)));
       moveFolder(src, dest);
       // 记录路径还原成它原本所属书库的位置，回收站里还原时即可放回原处（同样不能落到第一个书库）
@@ -643,7 +649,7 @@ function deleteDuplicates(ids) {
       failed.push({ id: c.id, title: c.title, error: e.message });
     }
   }
-  return { deleted, failed, deleteDir };
+  return { deleted, removed, failed, deleteDir };
 }
 
 module.exports = { DUPLICATES_DIR, FOLDER_NAME, sameWork, sequelInfo, isSequelPair, findDuplicates, moveDuplicates, listDuplicates, restoreDuplicates, deleteDuplicates, replaceKeeper, ensureFolder, adoptOrphans, compareDuplicate, healDuplicates, duplicateStatus };
