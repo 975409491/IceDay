@@ -107,7 +107,6 @@ start.bat / npm start
 | --- | --- |
 | `id` | 由文件夹路径/名称派生的稳定 ID；改名时尽量保留，避免引用失效 |
 | `title` / `folderName` / `path` / `folderRoot` | 展示名、磁盘文件夹名、绝对路径、所属书库根 |
-| `altTitle` / `fullTitle`（接口派生） | 双语名用 `splitBilingualTitle()` 在 `publicComic()` 读时拆：竖线分隔且恰有一段含假名时，中文名作 `title`、日文原名作 `altTitle`，`fullTitle` 保留完整原名；磁盘 `title` 与文件夹名一律不改。卡片/详情标题下多一行日文原名 |
 | `code` | 禁漫号（支持 `JM123456` / 纯数字 / 下划线约定） |
 | `cover` / `pageCount` / `chapters` | 封面文件路径、页数、章节分组（由 `scanRoot()/collectPages()` 派生） |
 | `coverRotate` / `coverMirror` | 封面方向：旋转 0/90/180/270 与左右镜像；所有封面展示处统一套用 |
@@ -235,7 +234,6 @@ queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
 - `go(view, extra, noHistory)` 是唯一导航入口：重复导航不压栈；历史里绕回的界面直接截断中间栈；离开详情前拦截未发表书评；分页前后保留页码与滚动位置。
 - 书评草稿按作品归属：`state.reviewDraftFor` 标记当前 DOM 的 textarea 属于哪部作品，`render()` / `refreshDetail()` 只从匹配的作品收拢草稿；换作品、发表成功、确认离开都走 `discardDetailDraft()` 连 DOM 一起清空，避免草稿串到下一部作品或已发表仍提示未发表。
 - `render()` 用 `renderToken` 丢弃过期异步结果；按 `state.view` 分支取数据并 `content.innerHTML = viewXxx()`；末尾统一恢复滚动、插入分页/返回/进度恢复提示、重绘左栏标签。
-- **列表/首页滚动性能**：`card()` 封面只写 `data-src` + `decoding="async"`，`setupCoverLoading()` 用 IntersectionObserver（`root=#content`、提前 400px）把进入视口附近的图排进低并发队列（`COVER_MAX_ACTIVE=3`），避免原生 `loading="lazy"` 一次放出几十个 `/thumb` 请求、在主进程里同步解码大图生成缩略图导致下滑掉帧；滚动期间 `body.is-scrolling` 关掉卡片 hover 的阴影/位移/按钮淡入过渡，停稳 100ms 恢复。
 
 ### 4.3 事件模型
 
@@ -324,7 +322,7 @@ queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
 | --- | --- | --- |
 | 左栏「我的标签」快速添加 | `openTagPicker()` | `/api/shelf-tags`，5×10 网格、搜索；先按分类标签/作者/登场人物/原作切换类型（facets 四类），再搜索；默认单选，「批量选择」进入多选，「全选」按当前筛选结果全选/取消；大小写变体按原文精确区分 |
 | 一键改名 | 标签库「一键修改」 | `/api/tags/rename` → `store.renameTag()`，全库按字段改名、大小写不敏感去重、保留目标写法，同步 shelfTags |
-| 无效标签库 | 标签库「无效标签」/ 设置页 / 详情删除标签时勾选 | `/api/ignored-tags` 支持 `names[]`，全库清理并给每部作品登记 `excludedMeta`，抓取/手工/合集三条写入口均不回写；详情/卡片/标签库/我的标签统一隐藏；`releaseIgnoredTag()` 解除。详情单颗 × / 合集 × / 编辑模式「删除选中」统一走 `askDeleteTagOptions()` 弹窗，勾选「标记为无效标签，并应用到全库其他作品」时改调 `markTagsIgnored()`；登记/解除/全库重清后都跑 `refreshBundleSnapshots()` 同步合集快照 |
+| 无效标签库 | 标签库「无效标签」/ 设置页 | `/api/ignored-tags` 支持 `names[]`，全库清理并给每部作品登记 `excludedMeta`，抓取/手工/合集三条写入口均不回写；详情/卡片/标签库/我的标签统一隐藏；`releaseIgnoredTag()` 解除 |
 | 相关推荐 | 详情标签字段 `+` 弹窗 | `/api/tags/suggest` → `store.suggestTags()`，以本作其它字段为线索找相似作品，推荐目标字段值；点一下即添加 |
 | 详情编辑模式 | 详情标题栏「✎ 编辑模式」 | 单部作品可在编辑框改作品名，「完成编辑」时 `/meta {renameFolder:true}` 同步重命名磁盘文件夹（ID 不变）；拖拽封面右下角 / 滑块调整详情封面宽度（`--cov-w`，按作品存 `coverW`，「完成编辑」保存）；四类标签保持原 chip 外观、整颗可勾选，勾选后「删除选中」即时落库（普通作品 `/meta` 整体写回、合集逐字段 `/bundleMeta remove`），支持全选四类/清空选择；无 textarea、禁漫号不在编辑态修改；放弃则连作品名/封面草稿一起丢弃 |
 | 连续添加 | 同上 | 弹窗内点推荐/回车即串行落库，不关闭；普通作品写自身 meta，合集写 bundleMeta |
@@ -360,7 +358,6 @@ queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
 - 容量：`列数 × floor(100 / 列数)`；后端 `alignedRanges()` 保证除末页外整行；前端 `pager()` 居中显示「上一页 / 第 x/y 页 / 跳转 / 下一页」。
 - `pageMemory` 按视图键记住页码；主动切页询问是否恢复，返回（含浏览器后退）直接恢复。
 - `backStack` 记录视图、查询词、分组、页码与滚动位置；重复导航与绕圈导航会去重/截断，避免「返回」来回跳。
-- **连点两次左栏「首页」＝清空所有浏览页**：`navHome()` 第一次点击仍走 `go('home')` 正常压栈，已在首页时的第二次点击调 `clearBrowsePages()` 清掉 `backStack / pageMemory / pendingResume / recReturn`，重绘后顶部「返回上一页」条消失并保留当前滚动位置；只清界面浏览状态，不动作品数据、阅读历史（阅读记录）与磁盘文件。
 
 ---
 
@@ -384,7 +381,7 @@ queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
 | --- | --- | --- | --- |
 | GET | `/api/bootstrap` | — | 书库树、收藏夹、shelfTags、ignoredTags、facets、user、settings、readerThemes、bookmarks、readerHabits、stats |
 | POST | `/api/flush` | — | 节流中的进度立即落盘；`{flushed}` |
-| GET | `/api/home` | `pool=<id,id,...>`、`recent=<条数>`、`random=<条数>` 可选 | `topRated / newlyAdded / favorites / random / recentTotal`；每行 `perRow` 本，`newlyAdded` 默认 4 行、`random` 默认 1 行（其余 1 行）；`recent` 按前端 `homeRecentRows` 行数请求，钳到 `recentTotal=可见未失联作品总数`，始终按 `addedAt` 降序；随机池缓存，仅刷新/换一批时换。首页「最近添加」右下角显示最后一部作品的入库时间（`YYYY-MM.DD`，本地时区）与「查看更多」，点击 `homeRecentRows += 2` 后**只把新增两行的卡片追加到 `#homeRecentGrid`、刷新 `#homeRecentFoot`**（不整页重绘，保留已解码封面/滚动位置/`content-visibility` 状态）；**返回前把本次显示作品与合集前 5 张成员封面排进高优缩略图预热队列**，避免滚动到附近时 `/thumb` 同步解码大图 |
+| GET | `/api/home` | `pool=<id,id,...>` 可选 | `topRated / newlyAdded / favorites / random`；每行 `perRow` 本，`newlyAdded` 4 行、`random` 2 行（其余 1 行）；随机池缓存，仅刷新/换一批时换 |
 | GET | `/api/profile` | — | `user / favorites / reviews / stats` |
 | POST | `/api/settings` | 任意 `settings` 字段 | 校验后 `Object.assign(store.settings, body)` 并保存 |
 | POST | `/api/user` | `name / avatar` | 更新本地用户资料并保存 |
@@ -436,8 +433,6 @@ queryComics 有 q/tag 时 = !inBundleId（仍排除 lost，包含失败件）
 | POST | `/api/bundles/dissolve` | `id` | 解散，成员回书库 |
 | GET | `/api/bundles/:id/members` | — | 成员列表带 `order` |
 | GET | `/api/bundles/candidates` | `q, except, self, limit` | 可加入合集的候选；排除失联/检视库/其它合集成员 |
-
-关键词匹配统一走 `normSearch()` + `matchQuery()`（书库查询与合集候选共用）：先 NFKC 归一（全角「？」→半角 `?`、全角英数字/片假名→半角），去标点与符号（「」、[]、_ 等），折叠空白并小写，再按空格分词做 AND 包含匹配。同系列分册标题常混用全/半角问号、有无引号与副标题，逐字匹配会让「搜完整标题」只命中其中一部。纯标点关键词归一后为空时退回字面匹配，不会突然放开成全库。双语标题先把中文主名与日文原名拆开、用空格并进检索池，两个名字（含片段）都能检索，且不会因归一化去掉竖线而产生跨段误命中；也认记录里显式存的 `altTitle`。
 
 ### 7.4 书签、回收站、阅读历史
 
