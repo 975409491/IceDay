@@ -88,7 +88,11 @@ function recycleIds(ids) {
       failed.push({ id: c.id, title: c.title, error: e.message });
     }
   }
-  if (changed.length) store.save();
+  if (changed.length) {
+    // 被移入回收站的合集成员从分册里摘掉（记录本身保留，还原时再手动加回合集）。
+    store.detachBundleMembers(changed.map(c => c.id));
+    store.save();
+  }
   if (toDrop.length) store.removeComics(toDrop);
   return { recycled, dropped, failed, deleteDir: DELETE_DIR, moved: changed.length, removed: toDrop.length };
 }
