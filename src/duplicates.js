@@ -88,8 +88,40 @@ function restoreParentFor(c, roots) {
 const normTitle = t => String(t || '').trim().toLowerCase();
 const normCode = c => String(c || '').trim().toUpperCase();
 
-/** 两份条目是否重复：名称相同或禁漫号相同（禁漫号须非空）。返回重复原因或空串。 */
+/** 全角数字转半角 + 统一空白，供分册解析使用。 */
+const normSeq = s => String(s || '').trim().toLowerCase()
+  .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+  .replace(/[\s　]+/g, ' ');
+const SEQ_UNIT = '(?:話|话|巻|卷|章|部|集|篇|回)';
+const SEQ_NUM = '(?:[0-9]{1,3}|[一二三四五六七八九十百]+)';
+
+/**
+ * 解析标题尾部的「明确分册序号」，返回 { base, seq }；不是明确分册则返回 null。
+ * 支持的写法：作品名 1 / 作品名1 / 作品名 二 / 作品名二 / 作品名第二部 / 第2卷 …
+ * 只认结尾的序号，且剥离后的前缀至少 2 字，避免把「R18」这类误当分册。
+ */
+function sequelInfo(title) {
+  const t = normSeq(title);
+  if (!t) return null;
+  let m = t.match(new RegExp('(?:[\\s·・\\-–—_]+|第)(' + SEQ_NUM + ')\\s*' + SEQ_UNIT + '?\\s*$'));
+  if (!m) m = t.match(new RegExp('(' + SEQ_NUM + ')\\s*' + SEQ_UNIT + '?\\s*$'));
+  if (!m) return null;
+  const base = t.slice(0, m.index).replace(/[\s·・\-–—_第]+$/g, '').trim();
+  if (base.length < 2) return null;
+  return { base, seq: m[1] };
+}
+
+/** 两部标题是否为「同一前缀 + 不同明确分册」（第一部/第二部、1/2、一/二 …）。 */
+function isSequelPair(a, b) {
+  const sa = sequelInfo(a), sb = sequelInfo(b);
+  return !!sa && !!sb && sa.base === sb.base && sa.seq !== sb.seq;
+}
+
+/** 两份条目是否重复：名称相同或禁漫号相同（禁漫号须非空）。
+ *  例外：标题呈明确分册关系（同前缀 + 1/2 或 一/二 等不同序号）时不算重复，
+ *  它们属于同一部合集的不同分册。前缀相同但后缀不清晰的情况仍判重，留给用户比对。 */
 function sameWork(a, b) {
+  if (isSequelPair(a.title, b.title)) return '';
   const ta = normTitle(a.title), tb = normTitle(b.title);
   const ca = normCode(a.code);
   const titleSame = !!ta && ta === tb;
@@ -245,7 +277,7 @@ function findDuplicates() {
       }
     }
   }
-  items.sort((a, b) => naturalCompare(a.title, b.title) || a.path.localeCompare(b.path));
+  items.sort((a, b) => naturalCompare(a.title, b.title) || String(a.path || '').localeCompare(String(b.path || '')));
   const value = { items, count: items.length };
   dupScanCache = { key, value, pendingCount: items.length };
   return value;
@@ -391,7 +423,7 @@ function compareDuplicate(id) {
  * 只动数据与检视库内的文件夹，绝不删除任何文件。
  */
 function healDuplicates() {
-  const result = { repairedCovers: 0, promoted: 0, droppedLost: 0 };
+  const result = { repairedCovers: 0, promoted: 0, promotedIds: [], droppedLost: 0 };
   const roots = store.folders.filter(f => !f.isDuplicates && !f.isFailed && !isReservedAppPath(f.path) && fs.existsSync(f.path)).map(f => f.path);
   for (const c of store.comics.filter(x => x.inDuplicates)) {
     const keeper = store.comic(c.duplicateOf);
@@ -402,8 +434,9 @@ function healDuplicates() {
         c.cover = pages[0]; c.pageCount = pages.length; c.chapters = chapters;
         result.repairedCovers++;
       }
-      if (keeperGone) {
-        // 正主没了，这份就是唯一实体：移回它原本所属的书库并清除重复标记。
+      // 正主没了（唯一实体），或与正主是「同前缀 + 明确分册」（第一部/第二部、1/2、一/二）：
+      // 都不属于重复，移回原本所属书库并清除检视标记，让它们能作为独立作品进入合集。
+      if (keeperGone || isSequelPair(c.title, keeper && keeper.title)) {
         try {
           const parent = restoreParentFor(c, roots);
           if (!parent) throw new Error('没有可用书库');
@@ -416,6 +449,7 @@ function healDuplicates() {
           delete c.originalPath; delete c.originalRoot; delete c.lost; delete c.lostAt;
           c.duplicateHandled = true;
           result.promoted++;
+          result.promotedIds.push(c.id);
         } catch (_) { /* 移动失败则保留在检视库，下次再试 */ }
       }
     }
@@ -612,4 +646,4 @@ function deleteDuplicates(ids) {
   return { deleted, failed, deleteDir };
 }
 
-module.exports = { DUPLICATES_DIR, FOLDER_NAME, sameWork, findDuplicates, moveDuplicates, listDuplicates, restoreDuplicates, deleteDuplicates, replaceKeeper, ensureFolder, adoptOrphans, compareDuplicate, healDuplicates, duplicateStatus };
+module.exports = { DUPLICATES_DIR, FOLDER_NAME, sameWork, sequelInfo, isSequelPair, findDuplicates, moveDuplicates, listDuplicates, restoreDuplicates, deleteDuplicates, replaceKeeper, ensureFolder, adoptOrphans, compareDuplicate, healDuplicates, duplicateStatus };
