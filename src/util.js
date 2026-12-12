@@ -38,6 +38,30 @@ function uniq(arr) {
   return [...new Set(arr.filter(Boolean))];
 }
 
+/**
+ * 双语作品名：有的标题把日文原名和中文译名用全角/半角竖线写在一起，
+ * 如「陰キャのKカップちゃん｜陰角的K罩杯妹妹」「與陌生女子共處一室之畫集 #1~3｜見知らぬ女子高生…」。
+ * 中文名当主标题，日文名当下一行副标题，两个名字都要能搜到。
+ *
+ * 判定依据是有无假名（平假名/片假名）：恰好一段含假名、另一段不含时才拆；
+ * 两段都含或都不含假名、段数不对时原样返回，避免把普通标题拦腰劈开。
+ * 只在读取时派生，不改磁盘里的 title，也不动文件夹名。
+ * @returns {{title:string, altTitle:string}} title=中文主名，altTitle=日文原名（无双语时为空）
+ */
+function splitBilingualTitle(raw) {
+  const s = String(raw ?? '').trim();
+  const parts = s.split(/\s*[｜|]\s*/).map(x => x.trim()).filter(Boolean);
+  if (parts.length !== 2) return { title: s, altTitle: '' };
+  const kana = /[\u3040-\u30ff\u31f0-\u31ff]/;
+  const jp = parts.filter(p => kana.test(p));
+  const cn = parts.filter(p => !kana.test(p));
+  if (jp.length !== 1 || cn.length !== 1) return { title: s, altTitle: '' };
+  const title = cn[0], altTitle = jp[0];
+  // 中文段不能是「本体_0319更新」这类备注，日文段也不能是单个假名碎片。
+  if (title.length < 2 || altTitle.length < 2) return { title: s, altTitle: '' };
+  return { title, altTitle };
+}
+
 function nowISO() {
   return new Date().toISOString();
 }
@@ -91,4 +115,4 @@ function isUnder(p, root) {
 }
 function isAppDir(p) { return isUnder(p, APP_ROOT); }
 
-module.exports = { IMAGE_EXT, isImage, idFrom, naturalCompare, uniq, nowISO, sendJson, readBody, normalizePath, APP_ROOT, isUnder, isAppDir };
+module.exports = { IMAGE_EXT, isImage, idFrom, naturalCompare, uniq, splitBilingualTitle, nowISO, sendJson, readBody, normalizePath, APP_ROOT, isUnder, isAppDir };
