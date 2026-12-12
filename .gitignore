@@ -6,3 +6,4 @@ data/*.json.bak
 Thumbs.db
 .tmp-test/
 .workbuddy/
+delete/
