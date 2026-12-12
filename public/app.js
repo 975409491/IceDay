@@ -74,7 +74,6 @@ const state = {
   detailEditing: false, detailEditId: null, detailDraft: null,
   detailPicked: null, // { tags:Set, authors:Set, characters:Set, works:Set } 勾选待删的标签
   selectMode: false, selectKind: 'delete', selected: new Set(), randomRefresh: false, randomPoolIds: null,
-  homeRecentRows: 4, // 首页「最近添加」当前显示的行数；「查看更多」每次 +2 行
   batchIncludeManual: false, // 重抓全库时是否连手动标注的作品一起覆写（只是界面勾选，不写进设置文件）
   moveTarget: 'default',
   bundleDraft: null // 制作编辑弹窗的暂存选择
@@ -352,24 +351,6 @@ async function go(view, extra = {}, noHistory = false) {
   $('#overlay').hidden = true;
   updateHash(); renderNav(); render();
 }
-/** 连点两次左栏「首页」＝清空所有浏览页：导航栈、页码记忆、一次性提示全部归零，回到干净首页。
- *  只清界面浏览状态，不动作品数据、阅读历史（阅读记录）与磁盘文件。 */
-function clearBrowsePages() {
-  const n = state.backStack.length;
-  state.backStack = [];
-  state.pageMemory = {};
-  state.pendingResume = null;
-  state.restoreScroll = $('#content').scrollTop; // 重绘后停在原处，别把人弹回页首
-  clearRecReturn();
-  return n;
-}
-async function navHome() {
-  if (state.view !== 'home') return go('home'); // 第一次点击：照常前进导航并压栈
-  const n = clearBrowsePages();                 // 第二次点击：清空浏览页
-  syncSearchBox();
-  await render();                               // 顶部「返回上一页」条随重绘消失
-  toast(n ? `已清空 ${n} 个浏览页` : '浏览页已是空的');
-}
 function renderNav() {
   const b = state.boot || { stats: {}, folders: [], collections: [] };
   const folders = b.folders || [], collections = b.collections || [];
@@ -468,17 +449,13 @@ function gotoPage(n) {
 function homePerRow() {
   return Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
 }
-/** 随机推荐只显示一行；换一批时按这个数量重抽候选池。 */
-function homeRandomCount() { return homePerRow(); }
-/** 最近添加当前应该显示的条数：初始四行，每次「查看更多」加两行。 */
-function homeRecentCount() { return homePerRow() * state.homeRecentRows; }
+/** 随机推荐显示两行；换一批时按这个数量重抽候选池。 */
+function homeRandomCount() { return homePerRow() * 2; }
 /** 首页数据每次都读，但随机推荐只在显式刷新时更换。 */
 async function loadHome() {
   // 随机池只在「刷新 / 换一批」时重新抽取；其余时候按缓存的 id 顺序取回，自动剔除失联作品
   const keepPool = !state.randomRefresh && state.randomPoolIds?.length;
-  const params = new URLSearchParams({ recent: String(homeRecentCount()), random: String(homeRandomCount()) });
-  if (keepPool) params.set('pool', state.randomPoolIds.join(','));
-  const h = await api('/api/home?' + params);
+  const h = await api('/api/home' + (keepPool ? '?pool=' + state.randomPoolIds.join(',') : ''));
   state.randomPoolIds = h.random.map(c => c.id);
   h.random = h.random.slice(0, homeRandomCount());
   state.home = h; state.randomRefresh = false;
@@ -598,7 +575,6 @@ async function render() {
   $('#moveBtn').classList.toggle('active-mode', state.selectMode && state.selectKind === 'move');
   if (state.selectMode) content.insertAdjacentHTML('afterbegin',
     state.selectKind === 'move' ? moveBar() : state.selectKind === 'failed' ? failedSelectBar() : deleteBar());
-  setupCoverLoading();
   setupRecommendCarousel();
   setupBundleCarousel();
   adaptWideCover();
@@ -650,10 +626,10 @@ function card(c, subText, subTitle, fromRec = false) {
       const imgs = (c.bundleCovers || []).slice(0, 5);
       if (!imgs.length) return '<div class="ph">合集</div>';
       return `<div class="bundle-stack">${imgs.map((src, i) =>
-        `<img class="bundle-sheet sheet-${i}" decoding="async" data-src="${src}" alt="">`).join('')}
+        `<img class="bundle-sheet sheet-${i}" loading="lazy" src="${src}" alt="">`).join('')}
         <span class="bundle-badge">${c.bundleCount || imgs.length} 部</span></div>`;
     })()
-    : (c.coverUrl ? `<img decoding="async" data-src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>');
+    : (c.coverUrl ? `<img loading="lazy" src="${c.coverUrl}" alt="">` : '<div class="ph">无封面</div>');
   const controls = sel ? `<span class="select-dot ${state.selected.has(c.id) ? 'on' : ''}"></span>`
     : c.lost ? `<button class="card-detail" data-detail="${c.id}">详情</button>`
     : `<button class="card-fav ${c.favorite ? 'on' : ''}" data-fav="${c.id}" title="${c.favorite ? '取消收藏' : '收藏'}">${c.favorite ? '♥' : '♡'}</button>
@@ -661,66 +637,19 @@ function card(c, subText, subTitle, fromRec = false) {
       <button class="card-detail" data-detail="${c.id}">详情</button>`;
   return `<div class="card ${coverClass(c)} ${c.lost ? 'lost' : ''} ${c.isBundle ? 'bundle' : ''} ${sel ? 'selectable' : ''} ${sel && state.selected.has(c.id) ? 'selected' : ''}" style="${coverStyle(c)}" ${attrs}>
     <div class="card-cover">${cover}${controls}${c.inFailed ? '<span class="card-flag">抓取失败</span>' : ''}</div>
-    <div class="card-title" title="${esc(c.fullTitle || c.title)}">${esc(c.title)}</div>
-    ${c.altTitle ? `<div class="card-alt" title="${esc(c.altTitle)}">${esc(c.altTitle)}</div>` : ''}
+    <div class="card-title" title="${esc(c.title)}">${esc(c.title)}</div>
     <div class="card-sub"${tip ? ` title="${esc(tip)}"` : ''}>${sub ? esc(sub) : '&nbsp;'}</div>
   </div>`;
 }
 /** 网格列数始终等于设置里的「每行本数」，作品数量不影响封面大小。
  *  单个卡片有最大宽度上限，防止每行本数很少时封面被拉得过大。 */
-function gridOpen(id = '') {
+function gridOpen() {
   const per = homePerRow();
-  return `<div class="grid"${id ? ` id="${id}"` : ''} style="--cols:${per};max-width:${per * 480 + (per - 1) * 20}px">`;
+  return `<div class="grid" style="--cols:${per};max-width:${per * 480 + (per - 1) * 20}px">`;
 }
-function section(title, list, extra = '', foot = '', gridId = '') {
+function section(title, list, extra = '') {
   if (!list?.length) return '';
-  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen(gridId)}${list.map(c => card(c)).join('')}</div>${foot ? `<div class="section-foot"${gridId ? ` id="${gridId}Foot"` : ''}>${foot}</div>` : ''}</div>`;
-}
-/* 封面低并发懒加载：原生 loading="lazy" 在下滑时会一次放出几十个 /thumb 请求，
- * 而缺缓存的 /thumb 会在主进程同步解码大图生成 220px jpg，一批撞上就掉帧。
- * 改成「进入视口附近才排队、同时在途最多 3 张」，缩略图预热队列也有时间先生成好。 */
-let coverQueue = [], coverActive = 0, coverObserver = null;
-const COVER_MAX_ACTIVE = 3;
-function pumpCovers() {
-  while (coverActive < COVER_MAX_ACTIVE && coverQueue.length) {
-    const img = coverQueue.shift();
-    if (!img.isConnected || !img.dataset.src) continue;
-    const src = img.dataset.src;
-    delete img.dataset.src;
-    coverActive++;
-    const done = () => { coverActive--; pumpCovers(); };
-    img.addEventListener('load', done, { once: true });
-    img.addEventListener('error', done, { once: true });
-    img.src = src;
-  }
-}
-function setupCoverLoading(root = document) {
-  coverQueue = coverQueue.filter(img => img.isConnected); // 切页后旧的排队项直接丢掉
-  if (!coverObserver) {
-    coverObserver = new IntersectionObserver(entries => {
-      for (const en of entries) if (en.isIntersecting) {
-        coverObserver.unobserve(en.target);
-        coverQueue.push(en.target);
-      }
-      pumpCovers();
-    }, { root: $('#content'), rootMargin: '400px 0px' });
-  }
-  root.querySelectorAll('img[data-src]').forEach(img => coverObserver.observe(img));
-}
-/** 入库时间标记：年份-月份.日期（addedAt 是 ISO UTC 串，按本地时区取年月日）。 */
-function addedDateLabel(v) {
-  if (!v) return '';
-  const d = new Date(v);
-  if (Number.isNaN(d.getTime())) return '';
-  const p = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}.${p(d.getDate())}`;
-}
-/** 「最近添加」右下角：最后一部作品的入库时间 + 每次多显示两行的「查看更多」。 */
-function homeRecentFoot(h) {
-  const stamp = addedDateLabel(h.newlyAdded.at(-1)?.addedAt);
-  const hasMore = h.newlyAdded.length < (Number(h.recentTotal) || h.newlyAdded.length);
-  return `${stamp ? `<span class="home-added-stamp" title="最后一部作品的入库时间">入库 ${esc(stamp)}</span>` : ''}
-    ${hasMore ? '<button class="more home-more" id="homeMore" title="按入库顺序再显示两行">查看更多 ↓</button>' : ''}`;
+  return `<div class="section"><h2>${title}${extra}</h2>${gridOpen()}${list.map(c => card(c)).join('')}</div></div>`;
 }
 function viewHome() {
   const h = state.home;
@@ -728,29 +657,7 @@ function viewHome() {
   if (!any) return `<div class="page-head"><h1>首页</h1></div><div class="empty"><span class="big">◫</span>书库还是空的<br>点击右上角「+ 添加」选择本地漫画文件夹</div>`;
   return `<div class="page-head"><h1>首页</h1><span class="sub">共 ${state.boot.stats.comics} 部作品 · ${state.boot.stats.pages} 页</span></div>` +
     section('推荐高分作品', h.topRated) + section('收藏作品', h.favorites) +
-    section('随机推荐', h.random, '<button class="more" id="reroll">换一批 ↻</button>') +
-    section('最近添加', h.newlyAdded, '', homeRecentFoot(h), 'homeRecentGrid');
-}
-/** 「查看更多」只把新增的两行追加到网格末尾，不整页重绘：
- *  已解码的封面、滚动位置和 content-visibility 的渲染状态都保留，首页越展开越不会重新卡一次。 */
-async function appendHomeRecent() {
-  state.homeRecentRows += 2;
-  try {
-    await loadHome();
-    const grid = $('#homeRecentGrid'), foot = $('#homeRecentFoot');
-    if (state.view !== 'home' || !grid || !foot) { // 结构已被别的重绘换掉：全量兜底
-      state.restoreScroll = $('#content')?.scrollTop || 0;
-      return render();
-    }
-    const more = state.home.newlyAdded.slice(grid.children.length).map(c => card(c)).join('');
-    if (more) grid.insertAdjacentHTML('beforeend', more);
-    foot.innerHTML = homeRecentFoot(state.home);
-    setupCoverLoading(grid);
-    // 卡片点击走全局事件委托，新插入的不用重新绑定
-  } catch (e) {
-    state.homeRecentRows -= 2; // 回滚行数，别让下次跳过两行
-    toast('加载失败：' + (e.message || '未知错误'));
-  }
+    section('随机推荐', h.random, '<button class="more" id="reroll">换一批 ↻</button>') + section('最近添加', h.newlyAdded);
 }
 function isDupFolder() {
   return state.view === 'folder' && !!(state.boot?.folders || []).find(f => f.isDuplicates && f.path === state.folderPath);
@@ -1353,8 +1260,7 @@ function viewDetail() {
   // 详情页只留一个「返回」：统一走导航历史栈，栈顶是什么就回什么
   // （搜索/列表 → 回那个界面；从另一部作品跳过来 → 回上一本详情）。
   return `<button class="detail-back" data-back>‹ 返回</button>
-  <div class="detail-head ${isBundle ? '' : 'single'}"><div class="detail-title" title="${esc(c.fullTitle || c.title)}">${esc(c.title)}
-    ${c.altTitle ? `<div class="detail-alt-title">${esc(c.altTitle)}</div>` : ''}</div>
+  <div class="detail-head ${isBundle ? '' : 'single'}"><div class="detail-title">${esc(c.title)}</div>
     <div class="detail-head-actions">${editToggle}${favBtn}</div></div>
   ${c.lost ? `<div class="lost-banner">关联漫画已失联：本地文件夹已移入回收站，评分与书评保留。可在左栏「回收站」一键还原，或彻底清空释放磁盘空间。</div>` : ''}
   ${inBundle}
@@ -1685,42 +1591,6 @@ function togglePickAll() {
   });
   updateDetailPickCount();
 }
-/**
- * 删除标签前的统一询问：默认只删当前范围；勾选后把值登记为「无效标签」，
- * 由 /api/ignored-tags 把全库其他作品同字段的同名值一起清掉，并防止抓取写回。
- * @param {{field:string,names:string[]}[]} jobs 按字段分组的待删值
- * @param {string} scopeHtml 当前作用域的说明（内部常量，已是安全 HTML）
- * @returns {Promise<{ignore:boolean}|null>} 取消返回 null
- */
-function askDeleteTagOptions(jobs, scopeHtml) {
-  const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' };
-  const rows = jobs.map(({ field, names }) => `<div class="form-row del-tag-row"><label>${esc(label[field] || field)}</label>
-    <div class="del-tag-list">${names.map(n => `<span class="chip">${esc(n)}</span>`).join('')}</div></div>`).join('');
-  const body = `<div class="hint del-tag-scope">即将从${scopeHtml}删除以下值：</div>
-    ${rows}
-    <label class="del-ignore-opt" for="delTagIgnore"><input type="checkbox" id="delTagIgnore">
-      <span><b>标记为无效标签，并应用到全库其他作品</b>
-      <small>勾选后这些值会加入「无效标签库」：全库所有作品在<b>相同字段</b>上的同名值都会被删除，左栏自建标签也会移除，之后抓取不会再写回。可在设置页「无效标签库」解除。</small></span></label>`;
-  const count = jobs.reduce((s, j) => s + j.names.length, 0);
-  return new Promise(resolve => {
-    modal('删除标签', body,
-      '<span class="spacer"></span><button class="btn" id="dtCancel">取消</button><button class="btn danger-solid" id="dtOk">确认删除</button>', count <= 4);
-    const done = v => { pendingConfirm = null; closeModal(); resolve(v); };
-    pendingConfirm = () => done(null);
-    $('#dtCancel').onclick = () => done(null);
-    $('#dtOk').onclick = () => done({ ignore: !!$('#delTagIgnore')?.checked });
-    document.querySelector('.modal-close').onclick = () => done(null);
-  });
-}
-/** 把多个字段的待删值登记为无效标签（顺带全库清理），返回受影响作品数 / 清除条数。 */
-async function markTagsIgnored(jobs) {
-  let comics = 0, removed = 0;
-  for (const { field, names } of jobs) {
-    const r = await api('/api/ignored-tags', { method: 'POST', body: { field, names } });
-    comics += r.comics || 0; removed += r.removed || 0;
-  }
-  return { comics, removed };
-}
 /** 批量删除勾选的标签：普通作品走 /meta 整体写回，合集逐字段走 /bundleMeta remove。 */
 async function deletePickedTags() {
   if (!state.detailEditing || !state.detailPicked || !state.detail) return;
@@ -1728,13 +1598,8 @@ async function deletePickedTags() {
   const jobs = DETAIL_PICK_FIELDS.filter(f => state.detailPicked[f].size).map(f => ({ field: f, names: [...state.detailPicked[f]] }));
   if (!jobs.length) return toast('请先勾选要删除的标签');
   const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' };
-  const choice = await askDeleteTagOptions(jobs, c.isBundle ? '<b>这个合集的所有分册</b>' : '<b>这部作品</b>');
-  if (!choice) return;
   try {
-    let affected = null;
-    if (choice.ignore) {
-      affected = await markTagsIgnored(jobs);
-    } else if (c.isBundle) {
+    if (c.isBundle) {
       const url = '/api/comics/' + encodeURIComponent(c.id) + '/bundleMeta';
       for (const { field, names } of jobs) {
         for (const name of names) {
@@ -1752,9 +1617,7 @@ async function deletePickedTags() {
     const total = jobs.reduce((s, j) => s + j.names.length, 0);
     for (const f of DETAIL_PICK_FIELDS) state.detailPicked[f].clear();
     await go('detail', { comicId: c.id }, true); // 重绘后回到编辑态（state.detailEditing 仍为 true）
-    toast(choice.ignore
-      ? `已标记 ${total} 个无效标签：全库 ${affected.comics} 部作品共清除 ${affected.removed} 处`
-      : `已删除 ${total} 个${jobs.length === 1 ? label[jobs[0].field] : '标签'}`);
+    toast(`已删除 ${total} 个${jobs.length === 1 ? label[jobs[0].field] : '标签'}`);
   } catch (e) { toast('删除失败：' + (e.message || '未知错误')); }
 }
 /** 绑定编辑模式的拖拽手柄、滑块与数字输入（每次 render 后调用）。 */
@@ -4689,7 +4552,6 @@ document.addEventListener('click', async e => {
   if (btn.id === 'detailEditCancel') return cancelDetailEdit();
   if (btn.id === 'coverWidthReset') return setDetailCoverWidth(0);
   if ('close' in d || btn.classList.contains('modal-close')) return closeModal();
-  if (btn.dataset.view === 'home') return navHome();
   if (btn.dataset.view) return go(btn.dataset.view);
   if (d.expand) { state.expanded[d.expand] = !state.expanded[d.expand]; return renderNav(); }
   if ('addcollection' in d) return promptModal('新建收藏夹', '收藏夹名称', '', async v => {
@@ -4850,13 +4712,9 @@ document.addEventListener('click', async e => {
     const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' }[kind] || '标签';
     const url = `/api/comics/${state.detail.id}/bundleMeta`;
     if (d.bundledel) {
-      const choice = await askDeleteTagOptions([{ field: kind, names: [d.bundledel] }], '<b>这个合集的所有分册</b>');
-      if (!choice) return;
-      if (choice.ignore) {
-        const r = await markTagsIgnored([{ field: kind, names: [d.bundledel] }]);
-        await render(); toast(`已把「${d.bundledel}」标记为无效标签：全库 ${r.comics} 部作品共清除 ${r.removed} 处`);
-        return;
-      }
+      const yes = await askConfirm('删除' + label,
+        `<div style="font-size:13px;color:#666;line-height:1.9">确定从<b>这个合集的所有分册</b>删除「${esc(d.bundledel)}」吗？<br>不影响左栏标签，也不影响其他合集。</div>`, '确认删除');
+      if (!yes) return;
       const r = await api(url, { method: 'POST', body: { op: 'remove', field: kind, value: d.bundledel } });
       await render(); toast(`已从 ${r.changed} 部分册删除「${d.bundledel}」`);
       return;
@@ -4868,13 +4726,10 @@ document.addEventListener('click', async e => {
   }
   if (d.deltag) {
     const kind = d.delkind || 'tags';
-    const choice = await askDeleteTagOptions([{ field: kind, names: [d.deltag] }], '<b>这部作品</b>');
-    if (!choice) return;
-    if (choice.ignore) {
-      const r = await markTagsIgnored([{ field: kind, names: [d.deltag] }]);
-      await render(); toast(`已把「${d.deltag}」标记为无效标签：全库 ${r.comics} 部作品共清除 ${r.removed} 处`);
-      return;
-    }
+    const label = { tags: '分类标签', authors: '作者', characters: '登场人物', works: '原作' }[kind] || '标签';
+    const yes = await askConfirm('删除' + label,
+      `<div style="font-size:13px;color:#666;line-height:1.9">确定要从<b>这部作品</b>删除「${esc(d.deltag)}」这个${label}吗？<br>只影响当前作品，不会删除左栏的标签，也不影响其他作品。</div>`, '确认删除');
+    if (!yes) return;
     const cur = (state.detail[kind] || []).filter(x => x !== d.deltag);
     await api(`/api/comics/${state.detail.id}/meta`, { method: 'POST', body: { [kind]: cur } });
     await render(); toast('已删除「' + d.deltag + '」');
@@ -4992,8 +4847,6 @@ document.addEventListener('click', async e => {
   }
   if (btn.id === 'sortBtn') return openSortMenu();
   if (btn.id === 'reroll') { state.randomPoolIds = (await api('/api/comics?sort=random')).items.filter(c => !c.lost).slice(0, homeRandomCount()).map(c => c.id); return render(); }
-  // 首页「最近添加」：按入库次序每次多显示两行；只追加新卡片，不重建整页。
-  if (btn.id === 'homeMore') return appendHomeRecent();
   // 相似推荐「换一批」：推进批号重抽权重，重新渲染详情（同一个作品复用候选池，不重新请求）。
   if (btn.id === 'recReroll') { rerollRec(); return render(); }
   if (btn.id === 'hamburger') { $('.sidebar').classList.toggle('collapsed'); return; }
@@ -5763,18 +5616,4 @@ window.addEventListener('hashchange', async () => {
   applyHash(); renderNav(); render();
 });
 
-/* 下滑时鼠标会连续扫过几十张卡片：每张都跑阴影/位移/按钮淡入过渡 = 持续重绘掉帧。
- * 滚动期间统一关掉这些 hover 动效，停稳 100ms 后恢复，不影响点击与静态悬停。 */
-let scrollIdleTimer = null;
-function setupScrollIdle() {
-  const content = $('#content');
-  if (!content || setupScrollIdle.bound) return;
-  setupScrollIdle.bound = true;
-  content.addEventListener('scroll', () => {
-    document.body.classList.add('is-scrolling');
-    clearTimeout(scrollIdleTimer);
-    scrollIdleTimer = setTimeout(() => document.body.classList.remove('is-scrolling'), 100);
-  }, { passive: true });
-}
-setupScrollIdle();
 bootstrap().catch(e => { $('#content').innerHTML = `<div class="empty">初始化失败：${esc(e.message)}</div>`; });
