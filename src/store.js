@@ -19,7 +19,7 @@ const DEFAULT = () => ({
   user: { name: '本地用户', avatar: '' },
   settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8,
     readerBg: '#1c1c1c', readerBgEnabled: false, readerThemeId: '', autoReadInterval: 5,
-    defaultHabitId: DEFAULT_HABIT_ID },
+    autoReadHotkey: 'Ctrl+Shift+KeyA', defaultHabitId: DEFAULT_HABIT_ID },
   createdAt: nowISO()
 });
 
