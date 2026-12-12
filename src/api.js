@@ -77,6 +77,14 @@ function queryComics(params) {
   return sortComics(list, params.get('sort') || 'added');
 }
 
+/** 书签列表：按添加时间倒序，附带作品快照用于书签栏展示（失联/无记录也能显示）。 */
+function bookmarksPayload() {
+  return [...store.bookmarks].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).map(b => {
+    const c = store.comic(b.comicId);
+    return { ...b, comic: c ? { id: c.id, title: c.title, coverUrl: publicComic(c).coverUrl, pageCount: c.pageCount, lost: !!c.lost } : null };
+  });
+}
+
 function previewEntry(e, batchConflict) {
   const conflict = batchConflict || store.comics.find(c => !c.lost && (c.id === e.id || c.title.toLowerCase() === e.title.toLowerCase()));
   return {
@@ -97,13 +105,14 @@ async function handle(req, res, u) {
       collections: collectionsPayload(),
       shelfTags: store.shelfTags, facets: store.facets(),
       user: store.data.user, settings: store.settings, readerThemes: store.data.readerThemes,
-      readerHabits: HABITS,
+      bookmarks: bookmarksPayload(), readerHabits: HABITS,
       stats: {
         comics: store.comics.length,
         pages: store.comics.reduce((s, c) => s + c.pageCount, 0),
         favorites: store.comics.filter(c => c.favorite).length,
         lost: store.comics.filter(c => c.lost).length,
         recycleCount: listRecycle().count,
+        bookmarks: store.bookmarks.length,
         deleteDir: DELETE_DIR,
         reviews: store.comics.reduce((s, c) => s + (c.reviews || []).length, 0),
         rated: store.comics.filter(c => c.rating > 0).length
@@ -230,6 +239,41 @@ async function handle(req, res, u) {
   if (p === '/api/comics/recycle' && method === 'POST') {
     const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
     return sendJson(res, 200, recycleIds(ids));
+  }
+
+  if (p === '/api/bookmarks' && method === 'GET') {
+    return sendJson(res, 200, { items: bookmarksPayload() });
+  }
+  if (p === '/api/bookmarks' && method === 'POST') {
+    const reason = String(body.reason ?? '').trim().slice(0, 500);
+    // 带 id 只改原因；否则按「作品 + 页码」新增或覆盖，保证同一页只有一个书签
+    if (body.id) {
+      const b = store.bookmarks.find(x => x.id === String(body.id));
+      if (!b) return sendJson(res, 404, { error: '书签不存在' });
+      b.reason = reason; b.updatedAt = nowISO();
+      store.save();
+      return sendJson(res, 200, { items: bookmarksPayload(), bookmark: b });
+    }
+    const comicId = String(body.comicId || ''), page = Number(body.page);
+    const c = store.comic(comicId);
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    if (c.lost) return sendJson(res, 400, { error: '失联作品无法添加书签' });
+    if (!Number.isInteger(page) || page < 0 || page >= c.pageCount) return sendJson(res, 400, { error: '页码超出范围' });
+    let b = store.bookmarks.find(x => x.comicId === comicId && x.page === page);
+    if (b) { b.reason = reason; b.updatedAt = nowISO(); }
+    else {
+      b = { id: idFrom('bookmark:' + comicId + ':' + page), comicId, page, reason, createdAt: nowISO() };
+      store.bookmarks.push(b);
+    }
+    store.save();
+    return sendJson(res, 200, { items: bookmarksPayload(), bookmark: b });
+  }
+  if (p === '/api/bookmarks' && method === 'DELETE') {
+    const id = String(u.searchParams.get('id') || '');
+    const before = store.bookmarks.length;
+    store.data.bookmarks = store.bookmarks.filter(x => x.id !== id);
+    if (store.bookmarks.length !== before) store.save();
+    return sendJson(res, 200, { items: bookmarksPayload(), removed: before - store.bookmarks.length });
   }
 
   if (p === '/api/recycle' && method === 'GET') {
