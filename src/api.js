@@ -94,11 +94,12 @@ async function handle(req, res, u) {
 
   if (p === '/api/home' && method === 'GET') {
     const all = store.comics;
+    const take = Math.max(2, Math.min(12, Number(store.settings.perRow) || 8));
     return sendJson(res, 200, {
-      topRated: sortComics(all.filter(c => c.rating > 0), 'rating').slice(0, 6).map(c => publicComic(c)),
-      newlyAdded: sortComics(all, 'added').slice(0, 6).map(c => publicComic(c)),
-      favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, 6).map(c => publicComic(c)),
-      random: sortComics(all, 'random').slice(0, 6).map(c => publicComic(c))
+      topRated: sortComics(all.filter(c => c.rating > 0), 'rating').slice(0, take).map(c => publicComic(c)),
+      newlyAdded: sortComics(all, 'added').slice(0, take).map(c => publicComic(c)),
+      favorites: sortComics(all.filter(c => c.favorite), 'added').slice(0, take).map(c => publicComic(c)),
+      random: sortComics(all, 'random').slice(0, 12).map(c => publicComic(c))
     });
   }
 
@@ -124,6 +125,20 @@ async function handle(req, res, u) {
     const c = store.comic(decodeURIComponent(detail[1]));
     if (!c) return sendJson(res, 404, { error: '作品不存在' });
     return sendJson(res, 200, publicComic(c, true));
+  }
+
+  if (detail && method === 'DELETE') {
+    const c = store.comic(decodeURIComponent(detail[1]));
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    const removed = store.removeComic(c.id);
+    return sendJson(res, 200, { removed, title: c.title });
+  }
+
+  if (p === '/api/comics/batch-delete' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+    const titles = ids.map(id => store.comic(id)).filter(Boolean).map(c => c.title);
+    const removed = store.removeComics(ids);
+    return sendJson(res, 200, { removed, titles });
   }
 
   const action = p.match(/^\/api\/comics\/([^/]+)\/(rate|review|favorite|like|meta|progress|refresh|shelfTag)$/);
