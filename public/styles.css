@@ -91,6 +91,15 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .card-title{font-size:13px;line-height:1.4;padding:6px 6px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card-sub{font-size:12px;color:#aaa;padding:0 6px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:20px}
 .card-sub .fav{color:var(--accent)}
+.card.lost .card-cover{background:#f2f2f2}
+.lost-cover{height:100%;display:flex;align-items:center;justify-content:center;color:#888;font-size:13px;letter-spacing:1px;background:repeating-linear-gradient(135deg,#f4f4f4,#f4f4f4 10px,#eee 10px,#eee 20px)}
+.card.lost .card-title{color:#888}
+.detail-lost{width:100%;aspect-ratio:136/190;display:flex;align-items:center;justify-content:center;color:#aaa;font-size:14px;background:repeating-linear-gradient(135deg,#f4f4f4,#f4f4f4 10px,#eee 10px,#eee 20px);border:1px solid var(--line)}
+.lost-banner{background:#fff8f3;border:1px solid #ffd9ba;color:#a8642c;font-size:12px;line-height:1.7;padding:9px 12px;border-radius:3px;margin:0 0 14px}
+.rm-list{display:flex;flex-direction:column;gap:10px;font-size:13px;color:#555;line-height:1.6}
+.rm-list>div{border:1px solid var(--line2);border-radius:3px;padding:9px 11px}
+.rm-list b{color:#333}
+.btn:disabled{opacity:.5;cursor:default}
 .empty{padding:60px 10px;text-align:center;color:#aaa;font-size:13px;line-height:2}
 .empty .big{font-size:30px;color:#e0e0e0;display:block;margin-bottom:8px}
 
