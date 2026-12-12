@@ -1,4 +1,4 @@
-/* ChasteStorage v0.27 — 原生前端 */
+/* ChasteStorage v0.28 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -161,14 +161,25 @@ function pagerNumbers(p, n) {
   return out;
 }
 function pager() {
-  if (!pagedView() || state.pages <= 1) return '';
-  const p = state.page, n = state.pages, cols = pageCols(), cap = pageCapacity();
+  if (!pagedView()) return '';
+  const p = state.page, n = Math.max(1, state.pages || 1), cols = pageCols(), cap = pageCapacity();
   const btn = (v, label, cls = '', disabled = false) =>
     `<button class="page-btn ${cls}" data-gotopage="${v}" ${disabled ? 'disabled' : ''}>${label}</button>`;
   return `<div class="pager">${btn(p - 1, '‹ 上一页', 'arrow', p <= 1)}` +
     pagerNumbers(p, n).map(x => x === '…' ? '<span class="page-ellipsis">…</span>' : btn(x, x, x === p ? 'active' : '')).join('') +
     `${btn(p + 1, '下一页 ›', 'arrow', p >= n)}` +
-    `<span class="pager-info">第 ${p} / ${n} 页 · 每页最多 ${cap} 本（${cols} 列 × ${pageRows(cols)} 行）</span></div>`;
+    `<span class="pager-jump">第 <input id="pageJump" class="page-jump" type="number" min="1" max="${n}" value="${p}" aria-label="页码，输入后回车或点击跳转"> / ${n} 页` +
+    `<button class="page-btn jump" id="pageJumpBtn">跳转</button></span>` +
+    `<span class="pager-info">每页最多 ${cap} 本（${cols} 列 × ${pageRows(cols)} 行）</span></div>`;
+}
+/** 输入页码跳转：空值/非数字保持当前页，超界自动钳制到合法页。 */
+function jumpToPage(raw) {
+  const s = String(raw ?? '').trim();
+  const el = $('#pageJump');
+  if (!/^\d+$/.test(s)) { if (el) el.value = state.page; return; }
+  const p = Math.max(1, Math.min(Number(s) || 1, state.pages || 1));
+  if (el && p === state.page) el.value = p; // 同页或钳制后回填，避免输入框留下非法值
+  gotoPage(Number(s));
 }
 function gotoPage(n) {
   const p = Math.max(1, Math.min(Number(n) || 1, state.pages || 1));
@@ -1033,7 +1044,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.27 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.28 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -1580,6 +1591,7 @@ document.addEventListener('click', async e => {
     state.boot.shelfTags = (await api('/api/bootstrap')).shelfTags; return render();
   }
   if (d.gotopage) return gotoPage(d.gotopage);
+  if (btn.id === 'pageJumpBtn') return jumpToPage($('#pageJump').value);
   if (d.sort) { state.sort = d.sort; if (pagedView()) state.page = 1; closeMenus(); return render(); }
   if (d.rmfolder) {
     if (!confirm('移除该书库及其中的漫画记录？本地文件不会被删除。')) return;
@@ -1657,6 +1669,7 @@ document.addEventListener('change', async e => {
     await bootstrap(); toast('每行本数已更新');
   } catch (err) { toast(err.message); }
 });
+document.addEventListener('focusin', e => { if (e.target?.id === 'pageJump') e.target.select(); });
 let searchTimer;
 $('#searchInput').addEventListener('input', e => {
   clearTimeout(searchTimer);
@@ -1669,6 +1682,9 @@ $('#searchInput').addEventListener('input', e => {
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target instanceof Element && e.target.id === 'rAutoCustom') {
     e.preventDefault(); return setAutoInterval(e.target.value, $('#rAuto'));
+  }
+  if (e.key === 'Enter' && e.target instanceof Element && e.target.id === 'pageJump') {
+    e.preventDefault(); return jumpToPage(e.target.value);
   }
   if (!$('#overlay').hidden) { // 书签等弹窗打开时不响应阅读器快捷键
     if (e.key === 'Escape') { closeModal(); closeMenus(); }
