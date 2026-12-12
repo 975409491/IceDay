@@ -408,6 +408,11 @@ async function handle(req, res, u) {
       if (!Number.isFinite(n) || n < 1 || n > 60) return sendJson(res, 400, { error: '翻页间隔需为 1–60 秒' });
       body.autoReadInterval = Math.round(n);
     }
+    if ('autoReadHotkey' in body) {
+      const h = String(body.autoReadHotkey ?? '');
+      if (h.length > 64 || !/^[A-Za-z0-9+]*$/.test(h)) return sendJson(res, 400, { error: '快捷键格式无效' });
+      body.autoReadHotkey = h;
+    }
     Object.assign(store.settings, body);
     store.save();
     return sendJson(res, 200, { settings: store.settings });
