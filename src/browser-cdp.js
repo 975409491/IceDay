@@ -124,22 +124,44 @@ function pageReady(html) {
 }
 
 /**
- * 在用户浏览器里开一个标签页加载 url，每秒检查一次，确认页面真正加载完毕（过完验证）后取回 HTML。
- * 用完立即关闭标签页，不干扰用户原有的窗口。
+ * 在用户浏览器里加载 url，确认页面真正加载完毕（过完验证）后取回 HTML。
+ * 复用一个常驻标签页：批量抓取时不会每部都开关一个新标签，抓完由 releaseWorker() 统一关闭。
  */
-async function fetchHtml(url, { waitMs = 30000, intervalMs = 1000 } = {}) {
+let workerId = '';
+
+async function findWorker() {
+  if (!workerId) return null;
+  try {
+    const list = await http('/json/list');
+    return (Array.isArray(list) ? list : []).find(t => t.id === workerId && t.type === 'page') || null;
+  } catch (_) { return null; }
+}
+
+function pathOf(u) {
+  try { return new URL(u).pathname.replace(/\/+$/, '') || '/'; }
+  catch (_) { return ''; }
+}
+
+async function fetchHtml(url, { waitMs = 30000, intervalMs = 1000, reuse = true } = {}) {
   const s = await status();
   if (!s.available) throw new Error('浏览器调试接口未开启：请在浏览器地址栏确认能用，或按设置页说明以调试模式启动浏览器');
 
-  let target = null;
+  let target = reuse ? await findWorker() : null;
+  const fresh = !target;
   let session = null;
   try {
-    target = await http('/json/new?' + encodeURIComponent(url), { method: 'PUT' });
+    if (fresh) {
+      target = await http('/json/new?' + encodeURIComponent(url), { method: 'PUT' });
+      if (reuse) workerId = target.id;
+    }
     if (!target.webSocketDebuggerUrl) throw new Error('浏览器未返回页面调试地址');
     session = await CdpSession.connect(target.webSocketDebuggerUrl);
     await session.send('Page.enable');
     await session.send('Runtime.enable');
+    // 复用标签时导航到新地址；新建标签已经打开目标地址。
+    if (!fresh) await session.send('Page.navigate', { url });
 
+    const wantPath = pathOf(url);
     const deadline = Date.now() + waitMs;
     let lastTitle = '';
     while (Date.now() < deadline) {
@@ -147,7 +169,7 @@ async function fetchHtml(url, { waitMs = 30000, intervalMs = 1000 } = {}) {
       let reply;
       try {
         reply = await session.send('Runtime.evaluate', {
-          expression: '(()=>{var h=document.documentElement?document.documentElement.outerHTML:"";return JSON.stringify({r:document.readyState,t:document.title||"",h:h});})()',
+          expression: '(()=>{var h=document.documentElement?document.documentElement.outerHTML:"";return JSON.stringify({r:document.readyState,t:document.title||"",u:location.href,h:h});})()',
           returnByValue: true
         }, 8000);
       } catch (_) { continue; } // 页面正在跳转，下一秒再看
@@ -156,13 +178,33 @@ async function fetchHtml(url, { waitMs = 30000, intervalMs = 1000 } = {}) {
       let state;
       try { state = JSON.parse(raw); } catch (_) { continue; }
       lastTitle = state.t || lastTitle;
-      if (state.r === 'complete' && pageReady(state.h)) return state.h;
+      // 复用标签时，导航完成前读到的还是上一页；路径对上才算拿到了这次的页面。
+      if (state.r === 'complete' && pathOf(state.u) === wantPath && pageReady(state.h)) return state.h;
     }
     throw new Error(`页面未就绪：等待 ${Math.round(waitMs / 1000)} 秒后仍停留在验证页或空白页${lastTitle ? '（当前标题：' + lastTitle + '）' : ''}`);
   } finally {
     if (session) session.close();
-    if (target && target.id) { try { await http('/json/close/' + target.id); } catch (_) { /* 用户可能已手动关掉 */ } }
+    // 只关「一次性」标签；常驻的留给下次复用，最后统一 releaseWorker。
+    if (target && target.id && (!reuse)) { try { await http('/json/close/' + target.id); } catch (_) { /* 用户可能已手动关掉 */ } }
+    scheduleIdleRelease();
   }
 }
 
-module.exports = { status, fetchHtml, launchCommand, PORT, BASE };
+/** 单部抓取结束后 30 秒没再用到，就自动关掉常驻标签，不给用户留垃圾标签。 */
+let idleTimer = null;
+function scheduleIdleRelease() {
+  if (!workerId) return;
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => { releaseWorker(); }, 30000);
+  if (idleTimer.unref) idleTimer.unref();
+}
+
+/** 抓取结束（完成/中止/取消）时关掉常驻标签页，不给用户留垃圾标签。 */
+async function releaseWorker() {
+  const id = workerId;
+  workerId = '';
+  if (!id) return false;
+  try { await http('/json/close/' + id); return true; } catch (_) { return false; }
+}
+
+module.exports = { status, fetchHtml, releaseWorker, launchCommand, PORT, BASE };
