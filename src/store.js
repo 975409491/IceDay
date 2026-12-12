@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { nowISO } = require('./util');
+const { parseFolderName } = require('./scanner');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DATA_FILE = path.join(DATA_DIR, 'library.json');
@@ -21,6 +22,23 @@ class Store {
   constructor() {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     this.data = this.load();
+    if (this.normalizeTitles()) this.save();
+  }
+
+  /**
+   * 旧版会把「_禁漫号」并进作品名（如「ハメられたがり 5_1496080」）。
+   * 启动时按新约定重解析文件夹名，只修复这类记录，不动手工改过的书名或评分、书评等数据。
+   */
+  normalizeTitles() {
+    let changed = false;
+    for (const c of this.data.comics || []) {
+      if (!c.folderName || c.metaSource === 'manual' || typeof c.title !== 'string') continue;
+      const meta = parseFolderName(c.folderName);
+      if (!meta.code || !c.title.includes('_' + meta.code)) continue;
+      if (c.title !== meta.title) { c.title = meta.title; changed = true; }
+      if (c.code !== meta.code) { c.code = meta.code; changed = true; }
+    }
+    return changed;
   }
 
   load() {
