@@ -128,6 +128,9 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .rm-list{display:flex;flex-direction:column;gap:10px;font-size:13px;color:#555;line-height:1.6}
 .rm-list>div{border:1px solid var(--line2);border-radius:3px;padding:9px 11px}
 .rm-list b{color:#333}
+.missing-folder{display:flex;justify-content:space-between;gap:10px;font-size:12px;color:#8a5b2b;background:#fff8f3;border:1px solid #ffd9ba;border-radius:3px;padding:5px 8px;margin-top:6px;word-break:break-all}
+.missing-folder span{white-space:nowrap;color:#b07a42}
+.missing-tag{display:inline-block;margin-left:6px;padding:0 5px;font-size:10px;line-height:16px;color:#b3541e;background:#fff2e6;border:1px solid #ffd9ba;border-radius:2px;vertical-align:1px}
 .btn:disabled{opacity:.5;cursor:default}
 .empty{padding:60px 10px;text-align:center;color:#aaa;font-size:13px;line-height:2}
 .empty .big{font-size:30px;color:#e0e0e0;display:block;margin-bottom:8px}
