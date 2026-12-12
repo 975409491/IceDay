@@ -837,11 +837,12 @@ function groupStart(i) {
   const step = habitStep(), last = Math.floor((reader.comic.pageUrls.length - 1) / step) * step;
   return Math.max(0, Math.min(Math.floor(i / step) * step, last));
 }
-const AUTO_STEPS = [2, 3, 5, 8, 10, 15, 20, 30];
+const AUTO_STEPS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; // 常用档位：最低 1s、最高 10s
+const AUTO_MIN = 1, AUTO_MAX = 60; // 自定义输入允许超出常用档位
 const autoRead = { on: false, left: 0, timer: null };
 function autoInterval() {
   const n = Number(state.boot?.settings?.autoReadInterval) || 5;
-  return Math.max(1, Math.min(60, Math.round(n)));
+  return Math.max(AUTO_MIN, Math.min(AUTO_MAX, Math.round(n)));
 }
 function updateAutoBtn() {
   const b = $('#rAuto'); if (!b) return;
@@ -871,7 +872,11 @@ function startAutoRead() {
 /** 手动翻页后重新开始计时，避免刚翻完立刻又自动翻。 */
 function resetAutoRead() { if (autoRead.on) { autoRead.left = autoInterval(); updateAutoBtn(); } }
 async function setAutoInterval(n, btn) {
-  n = Math.max(1, Math.min(60, Math.round(Number(n) || 5)));
+  const raw = Number(n);
+  if (String(n).trim() === '' || !Number.isFinite(raw) || raw < AUTO_MIN || raw > AUTO_MAX) {
+    return toast(`请输入 ${AUTO_MIN}–${AUTO_MAX} 之间的整数秒`);
+  }
+  n = Math.max(AUTO_MIN, Math.min(AUTO_MAX, Math.round(raw)));
   state.boot.settings.autoReadInterval = n;
   api('/api/settings', { method: 'POST', body: { autoReadInterval: n } }).catch(() => {});
   if (autoRead.on) { autoRead.left = n; updateAutoBtn(); }
@@ -891,7 +896,8 @@ function openReaderAutoMenu(btn) {
   m.innerHTML = `<button id="rAutoToggle" class="${autoRead.on ? 'active' : ''}">${autoRead.on ? '停止自动阅读' : '开启自动阅读'}</button>
     <div class="menu-label">翻页间隔（秒）</div>
     <div class="iv-grid">${AUTO_STEPS.map(n => `<button data-autointerval="${n}" class="${cur === n ? 'active' : ''}">${n}s</button>`).join('')}</div>
-    <div class="iv-custom"><input id="rAutoCustom" type="number" min="1" max="60" value="${cur}" title="自定义秒数"><button id="rAutoApply">应用</button></div>
+    <div class="menu-label">自定义间隔（可输入 ${AUTO_MIN}–${AUTO_MAX} 秒）</div>
+    <div class="iv-custom"><input id="rAutoCustom" type="number" min="${AUTO_MIN}" max="${AUTO_MAX}" step="1" value="${cur}" placeholder="秒数" title="自定义秒数"><button id="rAutoApply">应用</button></div>
     <div class="menu-hint">到最后一页会自动停止</div>`;
   placeReaderMenu(m, btn);
 }
@@ -1192,6 +1198,9 @@ $('#searchInput').addEventListener('input', e => {
   }, 220);
 });
 document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target instanceof Element && e.target.id === 'rAutoCustom') {
+    e.preventDefault(); return setAutoInterval(e.target.value, $('#rAuto'));
+  }
   if (reader) {
     if (e.target instanceof Element && e.target.closest('input')) return;
     if (e.key === 'Escape') return closeReader();
