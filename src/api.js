@@ -156,7 +156,18 @@ async function handle(req, res, u) {
 
   if (p === '/api/comics' && method === 'GET') {
     const list = queryComics(u.searchParams);
-    return sendJson(res, 200, { total: list.length, items: list.map(c => publicComic(c)) });
+    const total = list.length;
+    // 不传 page 时保持原来的全量返回；传 page 时按 limit 切片，页码自动钳制到有效范围
+    const rawPage = u.searchParams.get('page');
+    if (rawPage === null) return sendJson(res, 200, { total, items: list.map(c => publicComic(c)) });
+    const limit = Math.max(1, Math.min(500, Number(u.searchParams.get('limit')) || 100));
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const nPage = Number(rawPage);
+    const page = Math.max(1, Math.min(Number.isFinite(nPage) ? Math.floor(nPage) || 1 : 1, pages));
+    return sendJson(res, 200, {
+      total, page, pages, limit,
+      items: list.slice((page - 1) * limit, page * limit).map(c => publicComic(c))
+    });
   }
 
   if (p === '/api/home' && method === 'GET') {
