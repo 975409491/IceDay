@@ -1,4 +1,4 @@
-/* ChasteStorage v0.18 — 原生前端 */
+/* ChasteStorage v0.19 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -777,11 +777,19 @@ document.addEventListener('mouseup', () => { cpDrag = null; });
 
 /* ---------------- 设置 / 标签 / 排序 ---------------- */
 function viewSettings() {
-  const s = state.boot.settings;
+  const s = state.boot.settings, dh = habitById(s.defaultHabitId);
   return `<div class="page-head"><h1>设置</h1></div>
   <div class="form-row"><label>显示名称</label><input type="text" id="setName" value="${esc(state.profile.user.name)}"><button class="btn small" id="saveName">保存</button></div>
   <div class="form-row"><label>每行本数</label><select id="setPerRow">${Array.from({length:11},(_,i)=>i+2).map(n=>`<option value="${n}" ${n===(Number(s.perRow)||8)?'selected':''}>${n} 本</option>`).join('')}</select>
     <span class="hint" style="margin:0">选择后立即生效；封面等比缩放，默认 8 本</span></div>
+  <div class="detail-sep"></div>
+  <div class="section"><h2>阅读习惯</h2>
+    <div class="hint" style="margin:0 0 10px">默认组合：<b id="habitCurrent">${esc(dh.name)}</b>；阅读页可为某部作品单独设置，单独设置优先</div>
+    <div class="hint" style="margin:0;font-weight:600;color:#555">每屏页数</div>
+    <div class="habit-opts">${HABIT_PAGES.map(([id, , name]) => `<button class="habit-opt ${String(dh.pages) === id ? 'active' : ''}" data-defaulthabitpages="${id}">${name}</button>`).join('')}</div>
+    <div class="hint" style="margin:0;font-weight:600;color:#555">阅读方向</div>
+    <div class="habit-opts">${HABIT_DIRS.map(([id, name]) => `<button class="habit-opt ${dh.direction === id ? 'active' : ''}" data-defaulthabitdir="${id}">${name}</button>`).join('')}</div>
+  </div>
   <div class="detail-sep"></div>
   <div class="section"><h2>阅读背景颜色</h2>
     <label class="opt-row"><input type="checkbox" id="setReaderBgOn" ${s.readerBgEnabled ? 'checked' : ''}>自定义阅读背景（关闭时使用默认深色）</label>
@@ -804,7 +812,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.18 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.19 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -817,6 +825,18 @@ function openSortMenu() {
 
 /* ---------------- reader ---------------- */
 let reader = null;
+const HABIT_DIRS = [['ltr', '从左到右'], ['rtl', '从右到左'], ['down', '向下阅读']];
+const HABIT_PAGES = [['1', 1, '单页'], ['2', 2, '双页']];
+function habitList() { return state.boot?.readerHabits || []; }
+function habitById(id) { return habitList().find(h => h.id === id) || habitList()[0] || { id: '1-ltr', pages: 1, direction: 'ltr', name: '单页 · 从左到右' }; }
+/** 作品单独设置优先，否则跟随设置页的默认习惯。 */
+function currentHabitId() { return reader?.comic.habitId || state.boot?.settings?.defaultHabitId || '1-ltr'; }
+function habit() { return habitById(currentHabitId()); }
+function habitStep() { return habit().pages || 1; }
+function groupStart(i) {
+  const step = habitStep(), last = Math.floor((reader.comic.pageUrls.length - 1) / step) * step;
+  return Math.max(0, Math.min(Math.floor(i / step) * step, last));
+}
 const AUTO_STEPS = [2, 3, 5, 8, 10, 15, 20, 30];
 const autoRead = { on: false, left: 0, timer: null };
 function autoInterval() {
@@ -841,9 +861,10 @@ function startAutoRead() {
   updateAutoBtn();
   autoRead.timer = setInterval(() => {
     if (!reader) return stopAutoRead();
-    if (reader.index >= reader.comic.pageUrls.length - 1) return stopAutoRead('已读到最后一页，自动阅读已停止');
+    const step = habitStep(), last = Math.floor((reader.comic.pageUrls.length - 1) / step) * step;
+    if (reader.index >= last) return stopAutoRead('已读到最后一页，自动阅读已停止');
     autoRead.left--;
-    if (autoRead.left <= 0) { autoRead.left = autoInterval(); show(reader.index + 1, true); }
+    if (autoRead.left <= 0) { autoRead.left = autoInterval(); show(reader.index + step, true); }
     updateAutoBtn();
   }, 1000);
 }
@@ -874,25 +895,93 @@ function openReaderAutoMenu(btn) {
     <div class="menu-hint">到最后一页会自动停止</div>`;
   placeReaderMenu(m, btn);
 }
+function habitDirHint(dir) {
+  return dir === 'rtl' ? '← 下一页 · → 上一页'
+    : dir === 'down' ? '↓ 下一页 · ↑ 上一页（可滚轮）'
+      : '→ 下一页 · ← 上一页';
+}
+/** 按当前习惯重建图片区与点击区；习惯切换时无需重开阅读器。 */
+function buildReaderStage() {
+  const h = habit(), vert = h.direction === 'down';
+  const hits = vert
+    ? `<div class="reader-hit top" data-flip="-1"></div><div class="reader-hit bottom" data-flip="1"></div>`
+    : `<div class="reader-hit left" data-flip="${h.direction === 'rtl' ? 1 : -1}"></div><div class="reader-hit right" data-flip="${h.direction === 'rtl' ? -1 : 1}"></div>`;
+  const st = $('#rStage');
+  if (st) st.innerHTML = `<div class="reader-pages ${vert ? 'col' : 'row'} ${h.pages === 2 ? 'two' : 'one'}" id="rPages"></div>${hits}`;
+  const hint = $('#rFootHint'); if (hint) hint.textContent = habitDirHint(h.direction) + ' · Esc 退出';
+}
+let wheelLock = 0;
 async function openReader(id, page = 0) {
   stopAutoRead(); closeMenus();
   const c = await api('/api/comics/' + encodeURIComponent(id));
   if (c.lost || !c.pageUrls?.length) return toast('关联漫画已失联，无法阅读');
-  reader = { comic: c, index: Math.min(page, c.pageUrls.length - 1) };
+  reader = { comic: c, index: 0 };
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
-    <span class="rspacer"></span><span id="rCount"></span><button id="rAuto">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
-    <div class="reader-stage" id="rStage"><img id="rImg" alt=""><div class="reader-hit left" id="rLeft"></div><div class="reader-hit right" id="rRight"></div></div>
-    <div class="reader-foot"><span>← → 翻页 · Esc 退出</span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
+    <span class="rspacer"></span><span id="rCount"></span><button id="rHabit">习惯</button><button id="rAuto">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
+    <div class="reader-stage" id="rStage"></div>
+    <div class="reader-foot"><span id="rFootHint"></span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
   $('#rBack').onclick = closeReader;
-  $('#rLeft').onclick = () => flip(-1); $('#rRight').onclick = () => flip(1);
+  $('#rStage').onclick = e => {
+    const hit = e.target.closest('.reader-hit'); if (hit) flip(Number(hit.dataset.flip));
+  };
+  $('#rStage').onwheel = e => {
+    if (habit().direction !== 'down' || $('#rStage').classList.contains('fit')) return;
+    e.preventDefault();
+    const now = Date.now(); if (now - wheelLock < 350) return; wheelLock = now;
+    flip(e.deltaY > 0 ? 1 : -1);
+  };
   $('#rPage').onchange = e => show(Number(e.target.value) - 1);
   $('#rFit').onclick = () => {
     const s = $('#rStage'); s.classList.toggle('fit'); s.scrollTop = 0;
     $('#rFit').textContent = s.classList.contains('fit') ? '适应屏幕' : '适应宽度';
   };
-  show(reader.index);
+  buildReaderStage();
+  show(page);
   applyReaderBg();
+}
+function openReaderHabitMenu(btn) {
+  closeMenus();
+  const h = habit(), custom = !!reader?.comic.habitId;
+  const m = document.createElement('div');
+  m.className = 'reader-menu habit-menu';
+  m.innerHTML = `<div class="menu-label">每屏页数</div>
+    <div class="habit-grid">${HABIT_PAGES.map(([id, , name]) => `<button data-habitpages="${id}" class="${String(h.pages) === id ? 'active' : ''}">${name}</button>`).join('')}</div>
+    <div class="menu-label">阅读方向</div>
+    <div class="habit-grid three">${HABIT_DIRS.map(([id, name]) => `<button data-habitdir="${id}" class="${h.direction === id ? 'active' : ''}">${name}</button>`).join('')}</div>
+    <div class="menu-hint">当前：${esc(h.name)}（${custom ? '本部单独设置' : '跟随默认'}）</div>
+    <button id="rHabitReset" ${custom ? '' : 'disabled style="color:#777"'}>恢复默认习惯</button>`;
+  placeReaderMenu(m, btn);
+}
+async function applyComicHabit(id) {
+  if (!reader) return;
+  const comicId = reader.comic.id;
+  try {
+    const r = await api('/api/comics/' + comicId + '/habit', { method: 'POST', body: { habitId: id } });
+    // 请求期间可能已退出阅读器或打开别的作品，丢弃过期结果
+    if (!reader || reader.comic.id !== comicId) return;
+    reader.comic.habitId = r.habitId || '';
+    buildReaderStage();
+    show(reader.index);
+    openReaderHabitMenu($('#rHabit'));
+    toast(id ? `本部已设为「${habit().name}」` : '已恢复默认习惯');
+  } catch (e) { toast(e.message); }
+}
+/** 阅读页改习惯时只动一个维度，另一维度沿用当前值。 */
+function habitIdFrom(pages, dir) { return pages + '-' + dir; }
+async function setDefaultHabit(pages, dir) {
+  const cur = habitById(state.boot.settings.defaultHabitId);
+  const id = habitIdFrom(pages || String(cur.pages), dir || cur.direction);
+  if (id === state.boot.settings.defaultHabitId) return;
+  try {
+    const r = await api('/api/settings', { method: 'POST', body: { defaultHabitId: id } });
+    state.boot.settings.defaultHabitId = r.settings.defaultHabitId;
+    const h = habitById(id);
+    $('#habitCurrent').textContent = h.name;
+    document.querySelectorAll('[data-defaulthabitpages]').forEach(b => b.classList.toggle('active', b.dataset.defaulthabitpages === String(h.pages)));
+    document.querySelectorAll('[data-defaulthabitdir]').forEach(b => b.classList.toggle('active', b.dataset.defaulthabitdir === h.direction));
+    toast('默认阅读习惯已设为「' + h.name + '」');
+  } catch (e) { toast(e.message); }
 }
 function openReaderBgMenu(btn) {
   closeMenus();
@@ -906,17 +995,22 @@ function openReaderBgMenu(btn) {
 }
 function show(i, fromAuto = false) {
   if (!reader) return;
-  const urls = reader.comic.pageUrls, img = $('#rImg');
-  reader.index = Math.max(0, Math.min(i, urls.length - 1));
-  img.src = urls[reader.index];
-  $('#rCount').textContent = `${reader.index + 1} / ${urls.length}`;
+  const urls = reader.comic.pageUrls, h = habit(), step = h.pages;
+  reader.index = groupStart(i);
+  const pages = step === 1 ? [reader.index] : [reader.index, reader.index + 1].filter(k => k < urls.length);
+  // 从右到左时第一页在右边，因此双页的 DOM 顺序反转
+  const order = h.direction === 'rtl' && step === 2 ? [...pages].reverse() : pages;
+  $('#rPages').innerHTML = order.map(k => `<img src="${esc(urls[k])}" alt="" data-page="${k}">`).join('');
+  $('#rPages').scrollTop = 0; $('#rStage').scrollTop = 0;
+  $('#rCount').textContent = pages.length > 1 ? `${pages[0] + 1}-${pages[pages.length - 1] + 1} / ${urls.length}` : `${pages[0] + 1} / ${urls.length}`;
   $('#rTotal').textContent = `/ ${urls.length}`;
   $('#rPage').value = reader.index + 1;
-  [urls[reader.index + 1], urls[reader.index - 1]].forEach(u => { if (u) { const x = new Image(); x.src = u; } });
+  for (let k = reader.index + step; k < Math.min(urls.length, reader.index + step * 2); k++) { const x = new Image(); x.src = urls[k]; }
+  for (let k = Math.max(0, reader.index - step); k < reader.index; k++) { const x = new Image(); x.src = urls[k]; }
   api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page: reader.index } }).catch(() => {});
   if (!fromAuto) resetAutoRead();
 }
-function flip(d) { if (reader) show(reader.index + d); }
+function flip(d) { if (reader) show(reader.index + d * habitStep()); }
 function closeReader() {
   if (!reader) return;
   stopAutoRead(); closeMenus();
@@ -970,6 +1064,11 @@ document.addEventListener('click', async e => {
       return toast('方案「' + name + '」已保存');
     } catch (err) { return toast(err.message); }
   }
+  if (btn.id === 'rHabit') return openReaderHabitMenu(btn);
+  if (d.habitpages) return applyComicHabit(habitIdFrom(d.habitpages, habit().direction));
+  if (d.habitdir) return applyComicHabit(habitIdFrom(String(habit().pages), d.habitdir));
+  if (btn.id === 'rHabitReset') return applyComicHabit('');
+  if (d.defaulthabitpages || d.defaulthabitdir) return setDefaultHabit(d.defaulthabitpages, d.defaulthabitdir);
   if (btn.id === 'rAuto') return openReaderAutoMenu(btn);
   if (btn.id === 'rAutoToggle') {
     if (autoRead.on) stopAutoRead('已关闭自动阅读');
@@ -1094,11 +1193,19 @@ $('#searchInput').addEventListener('input', e => {
 });
 document.addEventListener('keydown', e => {
   if (reader) {
-    if (e.key === 'Escape') closeReader();
-    else if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); flip(1); }
-    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); flip(-1); }
-    else if (e.key === 'Home') show(0);
-    else if (e.key === 'End') show(reader.comic.pageUrls.length - 1);
+    if (e.target instanceof Element && e.target.closest('input')) return;
+    if (e.key === 'Escape') return closeReader();
+    const dir = habit().direction, key = e.key;
+    const next = dir === 'rtl' ? ['ArrowLeft', 'PageUp', ' ']
+      : dir === 'down' ? ['ArrowDown', 'PageDown', ' ', 'ArrowRight']
+        : ['ArrowRight', 'PageDown', ' '];
+    const prev = dir === 'rtl' ? ['ArrowRight', 'PageDown']
+      : dir === 'down' ? ['ArrowUp', 'PageUp', 'ArrowLeft']
+        : ['ArrowLeft', 'PageUp'];
+    if (next.includes(key)) { e.preventDefault(); return flip(1); }
+    if (prev.includes(key)) { e.preventDefault(); return flip(-1); }
+    if (key === 'Home') show(0);
+    else if (key === 'End') show(reader.comic.pageUrls.length - 1);
     return;
   }
   if (e.key === 'Escape') { closeModal(); closeMenus(); }
