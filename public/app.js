@@ -1,4 +1,4 @@
-/* ChasteStorage v0.17 — 原生前端 */
+/* ChasteStorage v0.18 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -804,7 +804,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.17 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.18 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
@@ -817,13 +817,71 @@ function openSortMenu() {
 
 /* ---------------- reader ---------------- */
 let reader = null;
+const AUTO_STEPS = [2, 3, 5, 8, 10, 15, 20, 30];
+const autoRead = { on: false, left: 0, timer: null };
+function autoInterval() {
+  const n = Number(state.boot?.settings?.autoReadInterval) || 5;
+  return Math.max(1, Math.min(60, Math.round(n)));
+}
+function updateAutoBtn() {
+  const b = $('#rAuto'); if (!b) return;
+  b.textContent = autoRead.on ? `自动阅读 ${autoRead.left}s` : '自动阅读';
+  b.classList.toggle('active', autoRead.on);
+}
+function stopAutoRead(msg) {
+  const wasOn = autoRead.on;
+  clearInterval(autoRead.timer); autoRead.timer = null; autoRead.on = false; autoRead.left = 0;
+  updateAutoBtn();
+  if (wasOn && document.querySelector('.auto-menu') && $('#rAuto')) openReaderAutoMenu($('#rAuto'));
+  if (msg) toast(msg);
+}
+function startAutoRead() {
+  clearInterval(autoRead.timer);
+  autoRead.on = true; autoRead.left = autoInterval();
+  updateAutoBtn();
+  autoRead.timer = setInterval(() => {
+    if (!reader) return stopAutoRead();
+    if (reader.index >= reader.comic.pageUrls.length - 1) return stopAutoRead('已读到最后一页，自动阅读已停止');
+    autoRead.left--;
+    if (autoRead.left <= 0) { autoRead.left = autoInterval(); show(reader.index + 1, true); }
+    updateAutoBtn();
+  }, 1000);
+}
+/** 手动翻页后重新开始计时，避免刚翻完立刻又自动翻。 */
+function resetAutoRead() { if (autoRead.on) { autoRead.left = autoInterval(); updateAutoBtn(); } }
+async function setAutoInterval(n, btn) {
+  n = Math.max(1, Math.min(60, Math.round(Number(n) || 5)));
+  state.boot.settings.autoReadInterval = n;
+  api('/api/settings', { method: 'POST', body: { autoReadInterval: n } }).catch(() => {});
+  if (autoRead.on) { autoRead.left = n; updateAutoBtn(); }
+  openReaderAutoMenu(btn); toast(`翻页间隔已设为 ${n} 秒`);
+}
+function placeReaderMenu(m, btn) {
+  const r = btn.getBoundingClientRect();
+  m.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+  m.style.top = (r.bottom + 6) + 'px';
+  $('#reader').appendChild(m);
+}
+function openReaderAutoMenu(btn) {
+  closeMenus();
+  const cur = autoInterval();
+  const m = document.createElement('div');
+  m.className = 'reader-menu auto-menu';
+  m.innerHTML = `<button id="rAutoToggle" class="${autoRead.on ? 'active' : ''}">${autoRead.on ? '停止自动阅读' : '开启自动阅读'}</button>
+    <div class="menu-label">翻页间隔（秒）</div>
+    <div class="iv-grid">${AUTO_STEPS.map(n => `<button data-autointerval="${n}" class="${cur === n ? 'active' : ''}">${n}s</button>`).join('')}</div>
+    <div class="iv-custom"><input id="rAutoCustom" type="number" min="1" max="60" value="${cur}" title="自定义秒数"><button id="rAutoApply">应用</button></div>
+    <div class="menu-hint">到最后一页会自动停止</div>`;
+  placeReaderMenu(m, btn);
+}
 async function openReader(id, page = 0) {
+  stopAutoRead(); closeMenus();
   const c = await api('/api/comics/' + encodeURIComponent(id));
   if (c.lost || !c.pageUrls?.length) return toast('关联漫画已失联，无法阅读');
   reader = { comic: c, index: Math.min(page, c.pageUrls.length - 1) };
   const r = $('#reader'); r.hidden = false;
   r.innerHTML = `<div class="reader-bar"><button id="rBack">‹ 返回</button><span class="rtitle">${esc(c.title)}</span>
-    <span class="rspacer"></span><span id="rCount"></span><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
+    <span class="rspacer"></span><span id="rCount"></span><button id="rAuto">自动阅读</button><button id="rBg">背景</button><button id="rFit">适应宽度</button></div>
     <div class="reader-stage" id="rStage"><img id="rImg" alt=""><div class="reader-hit left" id="rLeft"></div><div class="reader-hit right" id="rRight"></div></div>
     <div class="reader-foot"><span>← → 翻页 · Esc 退出</span><input id="rPage" type="number" min="1"><span id="rTotal"></span></div>`;
   $('#rBack').onclick = closeReader;
@@ -836,7 +894,7 @@ async function openReader(id, page = 0) {
   show(reader.index);
   applyReaderBg();
 }
-function openReaderBgMenu() {
+function openReaderBgMenu(btn) {
   closeMenus();
   const s = state.boot.settings, themes = state.boot.readerThemes || [];
   const m = document.createElement('div');
@@ -844,9 +902,9 @@ function openReaderBgMenu() {
   m.innerHTML = `<button id="rBgDefault" class="${!s.readerBgEnabled ? 'active' : ''}"><span class="sw" style="background:${DEFAULT_READER_BG}"></span>默认深色</button>` +
     themes.map(t => `<button data-readertheme="${esc(t.id)}" class="${s.readerThemeId === t.id ? 'active' : ''}"><span class="sw" style="background:${esc(t.color)}"></span>${esc(t.name)}</button>`).join('') +
     (themes.length ? '' : '<button style="color:#888" disabled>暂无保存的方案</button>');
-  $('#reader').appendChild(m);
+  placeReaderMenu(m, btn);
 }
-function show(i) {
+function show(i, fromAuto = false) {
   if (!reader) return;
   const urls = reader.comic.pageUrls, img = $('#rImg');
   reader.index = Math.max(0, Math.min(i, urls.length - 1));
@@ -856,10 +914,12 @@ function show(i) {
   $('#rPage').value = reader.index + 1;
   [urls[reader.index + 1], urls[reader.index - 1]].forEach(u => { if (u) { const x = new Image(); x.src = u; } });
   api('/api/comics/' + reader.comic.id + '/progress', { method: 'POST', body: { page: reader.index } }).catch(() => {});
+  if (!fromAuto) resetAutoRead();
 }
 function flip(d) { if (reader) show(reader.index + d); }
 function closeReader() {
   if (!reader) return;
+  stopAutoRead(); closeMenus();
   reader = null; $('#reader').hidden = true; $('#reader').innerHTML = '';
 }
 
@@ -867,6 +927,7 @@ function closeReader() {
 document.addEventListener('click', async e => {
   const t = e.target;
   if (suppressClick) { suppressClick = false; return; }
+  if (t.closest('.reader-menu') && !t.closest('button')) return;
   const btn = t.closest('button,[data-read],[data-sel],[data-tag],[data-dir],[data-sort],[data-star],[data-del],[data-detail],[data-searchtag],[data-chapter],[data-delreview],[data-addfield],[data-rmfolder],[data-back],[data-delcomic],[data-restore],[data-purge],[data-folder],[data-collection],[data-expand],[data-addcollection],[data-delcollection],[data-applytheme],[data-deltheme],[data-preset],[data-readertheme]');
   if (!btn) { closeMenus(); return; }
   const d = btn.dataset;
@@ -909,7 +970,15 @@ document.addEventListener('click', async e => {
       return toast('方案「' + name + '」已保存');
     } catch (err) { return toast(err.message); }
   }
-  if (btn.id === 'rBg') return openReaderBgMenu();
+  if (btn.id === 'rAuto') return openReaderAutoMenu(btn);
+  if (btn.id === 'rAutoToggle') {
+    if (autoRead.on) stopAutoRead('已关闭自动阅读');
+    else { startAutoRead(); toast(`自动阅读已开启，每 ${autoInterval()} 秒翻一页`); }
+    return openReaderAutoMenu($('#rAuto'));
+  }
+  if (d.autointerval) return setAutoInterval(d.autointerval, $('#rAuto'));
+  if (btn.id === 'rAutoApply') return setAutoInterval($('#rAutoCustom').value, $('#rAuto'));
+  if (btn.id === 'rBg') return openReaderBgMenu(btn);
   if (btn.id === 'rBgDefault') {
     state.boot.settings.readerBgEnabled = false; state.boot.settings.readerThemeId = '';
     applyReaderBg(); closeMenus(); persistReaderBg(); return toast('已恢复默认背景');
