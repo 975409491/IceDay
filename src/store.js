@@ -13,7 +13,7 @@ const DEFAULT = () => ({
   folders: [],       // 已添加的书库根目录
   shelfTags: [],     // 左栏用户自建的筛选标签
   user: { name: '本地用户', avatar: '' },
-  settings: { metadataProvider: 'local', onlineMetadata: false },
+  settings: { metadataProvider: 'local', onlineMetadata: false, perRow: 8 },
   createdAt: nowISO()
 });
 
@@ -51,6 +51,22 @@ class Store {
     else this.data.comics.push(comic);
     this.save();
     return this.comic(comic.id);
+  }
+
+  removeComic(id) {
+    const before = this.data.comics.length;
+    this.data.comics = this.data.comics.filter(c => c.id !== id);
+    if (this.data.comics.length !== before) this.save();
+    return before - this.data.comics.length;
+  }
+
+  removeComics(ids) {
+    const set = new Set(ids.map(String));
+    const before = this.data.comics.length;
+    this.data.comics = this.data.comics.filter(c => !set.has(c.id));
+    const removed = before - this.data.comics.length;
+    if (removed) this.save();
+    return removed;
   }
 
   addFolder(p) {
