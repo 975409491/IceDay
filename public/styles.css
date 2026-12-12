@@ -1,13 +1,20 @@
 :root{
   --bg:#ffffff; --side:#f3f3f3; --line:#e5e5e5; --line2:#ececec;
-  --text:#2b2b2b; --muted:#8b8b8b; --faint:#b3b3b3;
+  --text:#242424; --muted:#767676; --faint:#a0a0a0;
   --accent:#ff7d1a; --accent-soft:#fff2e7; --shadow:0 1px 4px rgba(0,0,0,.09);
 }
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
-body{font-family:"Segoe UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;font-size:14px;color:var(--text);background:var(--bg);-webkit-font-smoothing:antialiased}
+/* 字体栈：西文/数字优先 Segoe UI，中文走微软雅黑，日文名保留 Meiryo；
+   text-rendering 打开字距微调，长标题（本库多日文）更清晰。 */
+body{font-family:"Segoe UI","Microsoft YaHei","Meiryo","PingFang SC",system-ui,sans-serif;font-size:14px;line-height:1.5;color:var(--text);background:var(--bg);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 button,input,textarea,select{font-family:inherit;font-size:inherit;color:inherit}
 button{cursor:pointer;background:none;border:0;padding:0}
+/* 按钮类控件禁止文字被双击/拖拽选中，避免点完留下灰底“选中”假象 */
+button,.btn,.chip,.tag-chip,.nav-item,.page-btn,.detail-edit-title,.path-btn,.br-btn,[role="button"]{
+  -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent
+}
+button:focus:not(:focus-visible),.btn:focus:not(:focus-visible),.chip:focus:not(:focus-visible),.tag-chip:focus:not(:focus-visible){outline:none}
 svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
 [hidden]{display:none!important}
 .app{display:flex;height:100vh;overflow:hidden}
@@ -69,15 +76,50 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .pv-row span{color:#999;flex-shrink:0;min-width:96px}
 .pv-row b{color:#444;font-weight:500;word-break:break-all}
 .side-section{padding:10px 0 6px;border-top:1px solid #e8e8e8;min-height:0;overflow:auto;flex:1}
-.side-head{display:flex;align-items:center;justify-content:space-between;padding:2px 14px 8px;font-size:12px;color:#9a9a9a}
+/* 分组标题：与「首页」「本地库」等一级导航项同级（13px / #444），仅用字重区分标题身份 */
+.side-head{display:flex;align-items:center;justify-content:space-between;padding:2px 14px 8px;font-size:13px;color:#444;font-weight:600}
+.side-head-title{display:flex;align-items:center;gap:11px}
+.side-head svg{width:17px;height:17px;color:#777;flex-shrink:0}
 .mini-add{width:18px;height:18px;line-height:16px;border:1px solid #d0d0d0;border-radius:3px;color:#888;font-size:15px;background:#fff}
 .mini-add:hover{border-color:var(--accent);color:var(--accent)}
 .tag-list{display:flex;flex-wrap:wrap;gap:5px;padding:0 12px}
-.tag-chip{font-size:12px;padding:3px 8px;background:#fff;border:1px solid #e0e0e0;border-radius:12px;color:#666;display:inline-flex;align-items:center;gap:4px}
+.tag-chip{font-size:12px;padding:3px 8px;background:#fff;border:1px solid #e0e0e0;border-radius:12px;color:#666;display:inline-flex;align-items:center;gap:4px;cursor:pointer;user-select:none}
 .tag-chip:hover,.tag-chip.active{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
-.tag-chip .x{font-size:13px;color:#bbb;line-height:1}
+.tag-chip .x{font-size:13px;color:#bbb;line-height:1;cursor:pointer}
 .tag-chip .x:hover{color:#e55}
-.tag-empty{font-size:12px;color:#b5b5b5;padding:2px 2px}
+/* 添加标签弹窗：5 列 × 10 行，鼠标点选，其余翻页 */
+.tag-pick-types{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.tag-pick-types .tag-type{padding:4px 10px;border:1px solid var(--line);border-radius:14px;background:#fff;color:#666;font-size:12px;cursor:pointer}
+.tag-pick-types .tag-type:hover{border-color:var(--accent);color:var(--accent)}
+.tag-pick-types .tag-type.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);font-weight:600}
+.tag-pick-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:12px 0;max-height:min(58vh,540px);overflow:auto}
+.tag-pick-item{display:flex;align-items:flex-start;justify-content:space-between;gap:6px;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:#444;font-size:12px;cursor:pointer;text-align:left}
+.tag-pick-item b{font-weight:400;min-width:0;white-space:normal;overflow-wrap:anywhere;word-break:break-word;line-height:1.35}
+.tag-pick-item>span{color:#aaa;font-size:11px;flex-shrink:0}
+.tag-pick-item:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.tag-pick-item.selected{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}
+.tag-pick-item.selected b{font-weight:600}
+.tag-pick-empty{grid-column:1/-1;text-align:center;color:#999;padding:24px 0}
+.tag-pick-foot{display:flex;align-items:center;gap:8px;font-size:12px;color:#999}
+.tag-pick-foot .btn{padding:4px 10px;font-size:12px}
+.tag-pick-rename{display:flex;align-items:center;gap:8px;margin-top:10px;padding:10px;background:var(--accent-soft);border-radius:6px;font-size:12px}
+.tag-pick-rename[hidden]{display:none}
+.tag-pick-rename label{color:#555;flex-shrink:0}
+.tag-pick-rename input{flex:1;min-width:0}
+.modal-head .step .btn{margin:0}
+.tag-suggest{margin:12px 0 4px}
+.tag-suggest-head{font-size:12px;color:#888;margin-bottom:8px}
+.tag-suggest-list{display:flex;flex-wrap:wrap;gap:7px;max-height:200px;overflow:auto}
+.tag-suggest-item{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:5px 10px;border:1px solid var(--line);border-radius:14px;background:#fff;color:#555;font-size:12px;cursor:pointer}
+.tag-suggest-item:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.tag-suggest-item b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag-suggest-item span{color:#aaa;font-size:11px;flex-shrink:0}
+.tag-suggest-item.added{border-color:var(--line2);color:#aaa;background:#f7f7f7;cursor:default}
+.tag-suggest-item.added:hover{border-color:var(--line2);color:#aaa;background:#f7f7f7}
+.tag-suggest-item.added b{text-decoration:line-through;text-decoration-color:#bbb}
+.tag-added{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line2);font-size:12px;color:#888}
+.tag-added[hidden]{display:none}
+.tag-added-item{padding:3px 9px;border:1px solid var(--accent);border-radius:12px;background:var(--accent-soft);color:var(--accent)}
 .side-bottom{padding:8px 0 12px;border-top:1px solid #e8e8e8}
 
 /* ---------- top bar ---------- */
@@ -110,6 +152,9 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .section .more{font-weight:400;font-size:12px;color:#aaa;margin-left:auto}
 /* 详情：相似推荐单行滚动 */
 .rec-section{margin-top:4px}
+.rec-batch{font-weight:400;font-size:12px;color:var(--muted);margin-left:auto;white-space:nowrap}
+.section .more.rec-reroll{margin-left:10px;cursor:pointer;border:1px solid #e2e2e2;border-radius:14px;padding:4px 11px;background:#fff;color:#666;line-height:1;white-space:nowrap;transition:color .15s,border-color .15s,background .15s}
+.section .more.rec-reroll:hover{color:var(--accent);border-color:var(--accent);background:#fff8f2}
 .rec-viewport{overflow-x:auto;overflow-y:hidden;scrollbar-width:none;padding-bottom:4px}
 .rec-viewport::-webkit-scrollbar{display:none}
 .rec-track{display:grid;grid-auto-flow:column;grid-auto-columns:calc((100% - (var(--cols,8) - 1) * 20px) / var(--cols,8));gap:20px;min-width:100%}
@@ -140,7 +185,9 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .card-cover img{width:100%;height:100%;object-fit:cover;display:block;-webkit-user-drag:none;user-select:none}
 .card-cover .ph{height:100%;display:flex;align-items:center;justify-content:center;color:#ccc;font-size:12px}
 /* 合集封面：一摞书，第一话在最前，后面的逐张露出边缘；外层仍是普通 card-cover，尺寸不变 */
-.bundle-stack{position:absolute;inset:0;background:#eceff3;overflow:hidden}
+/* 合集堆叠层单独成层（z-index:0），否则内部封面的 z-index 会串到父级层叠上下文，
+   把收藏 / 删除 / 详情按钮压在下面，导致鼠标悬停时看不到、也点不到。 */
+.bundle-stack{position:absolute;inset:0;z-index:0;background:#eceff3;overflow:hidden}
 .bundle-stack .bundle-sheet{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover;border-radius:2px;box-shadow:-2px 2px 5px rgba(0,0,0,.28)}
 .bundle-stack .sheet-4{transform:translate(14%,-14%) scale(.86);z-index:1}
 .bundle-stack .sheet-3{transform:translate(10.5%,-10.5%) scale(.89);z-index:2}
@@ -150,14 +197,19 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .bundle-badge{position:absolute;left:4px;bottom:4px;z-index:6;background:rgba(20,20,20,.72);color:#fff;font-size:10px;line-height:16px;padding:0 6px;border-radius:9px;letter-spacing:.3px}
 .card.bundle .card-title::before{content:'合集';display:inline-block;margin-right:5px;padding:0 4px;font-size:10px;line-height:15px;vertical-align:1px;color:#fff;background:var(--accent);border-radius:2px}
 /* 控件尺寸以卡片宽度为基准等比缩放（1cqw = 卡片宽度的 1%，基准卡片 136px） */
-.card-detail{position:absolute;right:4.4cqw;bottom:4.4cqw;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:8.1cqw;color:#666;padding:2.2cqw 4.4cqw;opacity:0;transition:opacity .15s}
+.card-detail{position:absolute;right:4.4cqw;bottom:4.4cqw;z-index:3;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:8.1cqw;color:#666;padding:2.2cqw 4.4cqw;opacity:0;transition:opacity .15s}
 .card:hover .card-detail{opacity:1}
 .card-detail:hover{color:var(--accent);border-color:var(--accent)}
-.card-fav{position:absolute;right:22.8cqw;top:4.4cqw;width:14.7cqw;height:14.7cqw;line-height:12.5cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
-.card:hover .card-fav,.card-fav.on{opacity:1}
+/* 检视库「合」：把同名但实为不同分册的作品与正主做成合集，hover 才显示 */
+.card-bundle{position:absolute;left:4.4cqw;bottom:4.4cqw;z-index:3;width:14.7cqw;height:14.7cqw;line-height:13.2cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:9.5cqw;color:#a8642c;opacity:0;transition:opacity .15s}
+.card:hover .card-bundle{opacity:1}
+.card-bundle:hover{color:var(--accent);border-color:var(--accent)}
+/* 普通状态只显示封面：三个操作按钮一律 hover 才出现，收藏状态靠爱心本身是实心红心区分。 */
+.card-fav{position:absolute;right:22.8cqw;top:4.4cqw;z-index:3;width:14.7cqw;height:14.7cqw;line-height:12.5cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
+.card:hover .card-fav{opacity:1}
 .card-fav.on{color:#e05561;border-color:#f3c9cd}
 .card-fav:hover{color:#e05561;border-color:#e05561}
-.card-del{position:absolute;right:4.4cqw;top:4.4cqw;width:14.7cqw;height:14.7cqw;line-height:13.2cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
+.card-del{position:absolute;right:4.4cqw;top:4.4cqw;z-index:3;width:14.7cqw;height:14.7cqw;line-height:13.2cqw;text-align:center;background:rgba(255,255,255,.94);border:.7cqw solid #ddd;border-radius:2.2cqw;font-size:11cqw;color:#999;opacity:0;transition:opacity .15s}
 .card:hover .card-del{opacity:1}
 .card-del:hover{color:#d9534f;border-color:#d9534f}
 .card.selectable{cursor:default}
@@ -165,14 +217,18 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .card.selectable.selected{outline:2px solid var(--accent);outline-offset:-2px}
 .select-dot{position:absolute;right:5.1cqw;top:5.1cqw;width:13.2cqw;height:13.2cqw;box-sizing:border-box;border:1.5cqw solid #fff;border-radius:50%;background:#000;box-shadow:0 0 0 1px rgba(0,0,0,.3),0 1px 3px rgba(0,0,0,.45);z-index:2}
 .select-dot.on::after{content:'';position:absolute;left:1.45cqw;top:1.45cqw;width:7.35cqw;height:7.35cqw;border-radius:50%;background:#fff}
-.card-title{font-size:13px;line-height:1.4;padding:6px 6px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.card-sub{font-size:12px;color:#aaa;padding:0 6px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:20px}
+.card-title{font-size:13.5px;line-height:1.45;font-weight:500;padding:6px 6px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-sub{font-size:11.5px;color:#8f8f8f;padding:0 6px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:20px}
 .card-sub .fav{color:var(--accent)}
 .card-sub .dup-only{color:#c07a1e;font-weight:600}
+/* 抓取失败库的作品只在搜索结果里出现，左上角标一下，别和正常作品混淆。 */
+.card-flag{position:absolute;left:4.4cqw;top:4.4cqw;z-index:3;padding:.4cqw 1.8cqw;border-radius:999px;background:rgba(217,83,79,.92);color:#fff;font-size:7cqw;line-height:1.5;letter-spacing:.2px;pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,.25)}
 .card.lost .card-cover{background:#f2f2f2}
 .lost-cover{height:100%;display:flex;align-items:center;justify-content:center;color:#888;font-size:13px;letter-spacing:1px;background:repeating-linear-gradient(135deg,#f4f4f4,#f4f4f4 10px,#eee 10px,#eee 20px)}
 .card.lost .card-title{color:#888}
 .detail-lost{width:100%;aspect-ratio:136/190;display:flex;align-items:center;justify-content:center;color:#aaa;font-size:14px;background:repeating-linear-gradient(135deg,#f4f4f4,#f4f4f4 10px,#eee 10px,#eee 20px);border:1px solid var(--line)}
+/* 详情页封面缺失（有记录但没封面图）：给一个与失联占位同高的占位块，避免封面列塌成空白。 */
+.detail-nocover{width:100%;aspect-ratio:136/190;display:flex;align-items:center;justify-content:center;color:#ccc;font-size:13px;background:#f6f6f6;border:1px solid var(--line)}
 .lost-banner{background:#fff8f3;border:1px solid #ffd9ba;color:#a8642c;font-size:12px;line-height:1.7;padding:9px 12px;border-radius:3px;margin:0 0 14px}
 .rm-list{display:flex;flex-direction:column;gap:10px;font-size:13px;color:#555;line-height:1.6}
 .rm-list>div{border:1px solid var(--line2);border-radius:3px;padding:9px 11px}
@@ -186,12 +242,17 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .bundle-parts{margin:0}
 .bundle-parts-head{display:flex;align-items:baseline;gap:10px;font-size:14.5px;font-weight:600;margin-bottom:12px;color:var(--foreground);flex-wrap:wrap}
 .bundle-parts-head .hint{font-weight:400;font-size:12.5px}
-.bundle-part-viewport{display:flex;gap:14px;overflow-x:auto;overflow-y:hidden;padding:2px 2px 12px;scrollbar-width:none}
+/* 分册横向滑动：跟手连续拖，松手再平滑扣到整卡（见 app.js 的 endDrag），
+   不做 CSS 强制吸附 —— mandatory 会让松手瞬间「啪」地跳过去，手感很生硬。 */
+.bundle-part-viewport{display:flex;gap:14px;overflow-x:auto;overflow-y:hidden;padding:2px 2px 12px;scrollbar-width:none;
+  -webkit-user-select:none;user-select:none;cursor:grab}
+.bundle-part-viewport.dragging{cursor:grabbing}
+.bundle-part-viewport.dragging .bundle-part{transform:none!important}
 .bundle-part-viewport::-webkit-scrollbar{display:none}
 .bundle-part{flex:0 0 clamp(180px,calc((100% - 14px) / 2),340px);min-width:0;text-align:left;background:#fff;border:1px solid var(--line);border-radius:10px;padding:0;cursor:pointer;overflow:hidden;transition:transform .12s,border-color .12s,box-shadow .12s}
 .bundle-part:hover{transform:translateY(-3px);border-color:var(--accent);box-shadow:0 6px 18px rgba(0,0,0,.12)}
 .bundle-part .bp-cover{position:relative;display:block;width:100%;aspect-ratio:136/186;background:#f2f2f2;overflow:hidden}
-.bundle-part .bp-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.bundle-part .bp-cover img{width:100%;height:100%;object-fit:cover;display:block;-webkit-user-drag:none;pointer-events:none}
 .bundle-part .bp-ph{display:flex;align-items:center;justify-content:center;width:100%;height:100%;color:#aaa;font-size:13.5px}
 .bundle-part .bp-no{position:absolute;left:10px;top:10px;min-width:32px;height:32px;line-height:32px;text-align:center;border-radius:50%;background:var(--accent);color:#fff;font-size:15px;font-weight:600;padding:0 8px;box-shadow:0 2px 8px rgba(0,0,0,.22)}
 .bundle-part .bp-text{display:block;padding:12px 13px 14px}
@@ -203,9 +264,18 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .bundle-sec{display:flex;align-items:baseline;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line2);padding-bottom:5px;margin-top:4px}
 .bundle-sec b{font-size:13px;color:#333}
 .bundle-chosen,.bundle-cands{max-height:180px;overflow:auto;border:1px solid var(--line2);border-radius:3px;background:#fafafa;padding:4px 6px}
+.bundle-chosen{position:relative}
 .bundle-cands{max-height:150px;background:#fff}
 .bundle-row{display:flex;align-items:center;gap:6px;padding:4px 2px;border-bottom:1px dashed #eee;min-height:30px}
 .bundle-row:last-child{border-bottom:none}
+/* 自管 pointer 拖拽：被拖行走位留淡影，幽灵行跟手，插入线标落点；不触发原生 DnD。 */
+.bundle-chosen .bundle-row{user-select:none}
+.bundle-row .br-grip{flex:none;color:#c8c8c8;font-size:12px;letter-spacing:-2px;line-height:1;cursor:grab;user-select:none;padding:0 2px}
+.bundle-row .br-grip:active{cursor:grabbing}
+.bundle-row.dragging{opacity:.28}
+.bundle-row.bundle-ghost{opacity:.94;background:#fff;border-radius:4px;box-shadow:0 8px 22px rgba(0,0,0,.18);border-bottom:none}
+.bundle-drop-line{position:absolute;left:0;right:0;top:0;height:2px;background:var(--accent);border-radius:1px;pointer-events:none;transition:transform .06s linear}
+body.bundle-dragging{cursor:grabbing;user-select:none}
 .bundle-row .br-no{width:20px;height:20px;line-height:20px;text-align:center;border-radius:50%;background:#eee;color:#666;font-size:11px;flex:none}
 .bundle-row .br-name{flex:1;min-width:0;font-size:12px;color:#444;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bundle-row .br-name small{color:#999;font-size:11px}
@@ -220,19 +290,86 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 /* ---------- detail ---------- */
 .detail-back{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:#888;margin-bottom:18px}
 .detail-back:hover{color:var(--accent)}
-.detail{display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);gap:42px;max-width:1120px}
+.detail{--cvh:340px;display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);gap:42px;max-width:1120px}
 /* 合集：右侧再多一栏放分册，铺满可用宽度（不再挤在中间、右边留大片空白）。 */
 .detail.has-bundle{grid-template-columns:minmax(230px,300px) minmax(300px,1fr) minmax(420px,1.2fr);gap:30px;max-width:none}
 .detail-parts{min-width:0}
 .detail-cover img{width:100%;display:block;border:1px solid var(--line);box-shadow:var(--shadow);background:#f6f6f6}
+/* 详情页超宽封面（原图宽高比>1.1，如 1280×528 的条幅）：
+   整张完整显示，高度与普通竖版封面一致，横向加宽封面列去容纳；合集把分册压到每行2部让位。 */
+.detail.wide-cover{--cvh:470px;grid-template-columns:minmax(0,calc(var(--cvh) * var(--wide-cover-ratio,2))) minmax(280px,1fr);gap:28px;max-width:none}
+.detail.has-bundle.wide-cover{grid-template-columns:minmax(0,calc(var(--cvh) * var(--wide-cover-ratio,2))) minmax(260px,1fr) minmax(340px,.9fr);gap:22px}
+.detail.wide-cover>.detail-cover>img{width:100%;height:auto;max-width:none}
+/* 合集堆叠封面若首张是长条：整摞按长条比例放大，sheet 用 contain 完整显示不裁切 */
+.detail.wide-cover>.detail-cover>.detail-stack{width:100%;aspect-ratio:auto;height:var(--cvh)}
+.detail.wide-cover>.detail-cover .bundle-sheet{object-fit:contain;background:#eceff3}
+.detail.wide-cover .bundle-part{flex-basis:clamp(180px,calc((100% - 14px) / 2),340px)}
+/* 封面方向：旋转/镜像只改视觉，不改卡片占位。90/270 时把图片框换成竖条再旋转，避免溢出。 */
+.card .card-cover img,.card .bundle-sheet,.bundle-part .bp-cover img,
+.detail-cover>img,.detail-cover .bundle-sheet{transform:rotate(var(--cov-rot,0deg)) scaleX(var(--cov-flip,1));transform-origin:center}
+.card.cover-r90 .card-cover img,.card.cover-r270 .card-cover img,
+.bundle-part.cover-r90 .bp-cover img,.bundle-part.cover-r270 .bp-cover img{object-fit:contain}
+.detail.cover-r90>.detail-cover>img,.detail.cover-r270>.detail-cover>img,
+.detail.wide-cover.cover-r90>.detail-cover>img,.detail.wide-cover.cover-r270>.detail-cover>img{width:var(--cvh);height:auto;max-width:none}
+.detail.cover-r90>.detail-cover .bundle-sheet.sheet-0,.detail.cover-r270>.detail-cover .bundle-sheet.sheet-0,
+.detail.wide-cover.cover-r90>.detail-cover .bundle-sheet.sheet-0,.detail.wide-cover.cover-r270>.detail-cover .bundle-sheet.sheet-0{width:var(--cvh);height:auto;left:50%;top:50%;object-fit:initial;transform:translate(-50%,-50%) rotate(var(--cov-rot)) scaleX(var(--cov-flip))}
 .detail-cover .cover-foot{margin-top:14px;font-size:12px;color:#aaa;line-height:1.8;border-top:1px solid var(--line2);padding-top:10px}
+.cover-tools{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
+.cover-tool{padding:3px 8px;border:1px solid var(--line);border-radius:4px;background:#fff;color:#666;font-size:11px;cursor:pointer}
+.cover-tool:hover,.cover-tool.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.cover-state{color:#bbb;font-size:11px}
 .detail-cover .cover-tags{color:var(--muted);font-weight:500}
+/* 详情编辑模式：自定义封面宽度覆盖默认/宽封面列宽，图片按列宽等比缩放。 */
+.detail.custom-w{grid-template-columns:minmax(160px,var(--cov-w,340px)) minmax(0,1fr);gap:30px}
+.detail.custom-w.has-bundle{grid-template-columns:minmax(160px,var(--cov-w,300px)) minmax(280px,1fr) minmax(340px,.9fr)}
+.detail.custom-w.wide-cover,.detail.custom-w.has-bundle.wide-cover{grid-template-columns:minmax(160px,var(--cov-w,340px)) minmax(280px,1fr);gap:26px}
+.detail.custom-w.has-bundle.wide-cover{grid-template-columns:minmax(160px,var(--cov-w,300px)) minmax(260px,1fr) minmax(340px,.9fr)}
+.detail.custom-w>.detail-cover{max-width:none}
+.detail.custom-w.wide-cover>.detail-cover>img{width:100%;height:auto}
+.detail.custom-w.wide-cover>.detail-cover>.detail-stack{width:100%;height:auto;aspect-ratio:var(--wide-cover-ratio,2)}
+.detail.custom-w.cover-r90>.detail-cover>img,.detail.custom-w.cover-r270>.detail-cover>img,
+.detail.custom-w.wide-cover.cover-r90>.detail-cover>img,.detail.custom-w.wide-cover.cover-r270>.detail-cover>img{width:var(--cov-w,340px)}
+.detail.custom-w.cover-r90>.detail-cover .bundle-sheet.sheet-0,.detail.custom-w.cover-r270>.detail-cover .bundle-sheet.sheet-0,
+.detail.custom-w.wide-cover.cover-r90>.detail-cover .bundle-sheet.sheet-0,.detail.custom-w.wide-cover.cover-r270>.detail-cover .bundle-sheet.sheet-0{width:var(--cov-w,340px)}
+/* 编辑模式的封面右下角拖拽手柄：悬停/拖动时高亮，明确可交互。 */
+.cover-resize-handle{position:absolute;right:-7px;top:44%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;
+  border:1px solid var(--accent);border-radius:50%;background:#fff;color:var(--accent);font-size:14px;line-height:1;cursor:ew-resize;user-select:none;touch-action:none;box-shadow:var(--shadow);z-index:3}
+.cover-resize-handle:hover,.detail.resizing .cover-resize-handle{background:var(--accent);color:#fff}
+.detail.editing{outline:1px dashed var(--line2);outline-offset:18px;border-radius:6px}
+.detail.editing .detail-cover{position:relative}
+.detail-edit-bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:0 0 14px;padding:9px 12px;border:1px solid var(--accent);border-radius:5px;background:var(--accent-soft);font-size:12px;color:#666}
+.detail-edit-bar b{color:var(--accent);font-size:13px}
+.detail-title-editor{display:flex;align-items:center;gap:10px;margin:0 0 12px;font-size:12px;color:#666}
+.detail-title-editor label{flex:none;color:var(--accent);font-weight:600}
+.detail-title-editor input{flex:1;min-width:0;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:3px;background:#fff;color:#333;font-size:13px;outline:none}
+.detail-title-editor input:focus{border-color:var(--accent)}
+.cover-resize-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px;font-size:11px;color:#888}
+.cover-resize-bar input[type=range]{flex:1;min-width:90px;accent-color:var(--accent)}
+.cover-resize-bar input[type=number]{width:62px;padding:2px 5px;border:1px solid var(--line);border-radius:3px;font-size:11px;color:#555;background:#fff}
+/* 编辑模式：标签保持原 chip 外观，整颗可勾选，用来批量删除 */
+.chip.pick{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-family:inherit;line-height:1.3;transition:transform .12s,border-color .12s,color .12s,background .12s}
+.chip.pick:hover{border-color:var(--accent);color:var(--accent)}
+.chip.pick .pick-box{flex:none;display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;border:1px solid #bbb;border-radius:3px;font-size:11px;line-height:1;color:#fff;background:#fff}
+.chip.pick.on{border-color:#e05561;color:#e05561;background:#fff4f5}
+.chip.pick.on .pick-box{background:#e05561;border-color:#e05561}
+.detail-pick-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:0 0 12px;padding:8px 11px;border:1px solid var(--line);border-radius:5px;background:#fafafa;font-size:12px;color:#666}
+.detail-pick-bar b{color:#e05561;font-size:13px}
+.detail-pick-bar .btn.danger:disabled{opacity:.45;cursor:not-allowed}
+.detail-head .detail-edit-title.on{color:var(--accent);border-color:var(--accent);background:var(--accent-soft);font-weight:600}
 .detail-title{font-size:17px;font-weight:600;line-height:1.5;margin:0 0 4px}
 /* 详情页标题栏：右侧常驻一个醒目的收藏按键 */
 .detail-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0 0 14px}
+/* 单部作品：按钮紧跟标题，像小窗那样紧凑；合集（右侧有分集）仍保持两端对齐 */
+.detail-head.single{justify-content:flex-start;gap:14px}
 .detail-head .detail-title{margin:0;min-width:0;word-break:break-word}
-.detail-fav{flex:none;display:inline-flex;align-items:center;gap:7px;border:1px solid #ddd;border-radius:20px;
-  padding:8px 18px;font-size:14px;line-height:1;color:#777;background:#fff;cursor:pointer;white-space:nowrap;
+.detail-head-actions{display:flex;align-items:center;gap:10px;flex:none}
+/* 详情页标题栏轻量的编辑模式 / 收藏按钮；改名已并入编辑模式 */
+.detail-edit-title{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid #d2d2d2;border-radius:20px;
+  padding:7px 14px;font-size:13px;line-height:1;color:#4a4a4a;background:#fff;cursor:pointer;white-space:nowrap;
+  font-family:inherit;transition:color .15s,border-color .15s,background .15s}
+.detail-edit-title:hover{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
+.detail-fav{flex:none;display:inline-flex;align-items:center;gap:7px;border:1px solid #d2d2d2;border-radius:20px;
+  padding:8px 18px;font-size:14px;line-height:1;color:#3f3f3f;background:#fff;cursor:pointer;white-space:nowrap;
   transition:color .15s,border-color .15s,background .15s,box-shadow .15s}
 .detail-fav .heart{font-size:18px;line-height:1}
 .detail-fav:hover{border-color:#e05561;color:#e05561;background:#fff7f8;box-shadow:0 2px 10px rgba(224,85,97,.13)}
@@ -251,12 +388,31 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .chip-del{display:none;margin-left:6px;color:#e55;font-weight:700;font-size:14px;line-height:1;cursor:pointer}
 .chip.click:hover .chip-del{display:inline-block}
 .chip-del:hover{color:#c0392b}
+.chip-edit{display:none;margin-left:6px;color:#888;font-weight:700;font-size:12px;line-height:1;cursor:pointer}
+.chip.click:hover .chip-edit{display:inline-block}
+.chip-edit:hover{color:var(--accent)}
 .chip.add{color:#999;border-style:dashed;cursor:pointer}
 .chip.add:hover{color:var(--accent);border-color:var(--accent)}
-.chip.all{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
-/* 合集标签继承自成员：只读提示，没有边框按钮感 */
-.chip.ro-hint{border-color:transparent;background:transparent;color:#a9a9a9;font-size:12px;padding-left:2px;cursor:default}
+/* 现在是真的按钮（button），要抹掉浏览器默认字体/内边距，保持和 chip 一致 */
+.chip.all{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);
+  font-family:inherit;font-size:13px;line-height:1.3;cursor:pointer}
+/* 详情页阅读进度：直接看到读到第几页，并可从头重读 / 清空 */
+.detail-progress{border:1px solid var(--line2);background:#fafafa;border-radius:3px;padding:10px 12px;margin:16px 0 -6px}
+.dp-line{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--muted)}
+.dp-line b{font-weight:600;color:var(--text)}
+.dp-track{height:5px;border-radius:3px;background:#e8e8e8;overflow:hidden;margin:8px 0 10px}
+.dp-fill{height:100%;border-radius:3px;background:var(--accent);transition:width .25s}
+.dp-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.dp-last{font-size:11.5px;color:var(--faint)}
 .detail-actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center;margin:18px 0}
+/* 设置页「无效标签库」：一条一个 chip，字段名做前缀，右侧常驻删除按钮 */
+.ign-list{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 0 120px;min-height:28px;align-items:center}
+.ign-chip{display:inline-flex;align-items:center;gap:7px;font-size:13px;padding:4px 6px 4px 10px;border:1px solid #e8d7d7;
+  border-radius:3px;color:#8a5a5a;background:#fdf7f7;line-height:1.3}
+.ign-chip b{font-weight:600;color:#b0726f;font-size:11.5px;padding:1px 6px;border-radius:2px;background:#f6e6e6;white-space:nowrap}
+.ign-del{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:0;
+  border-radius:50%;background:transparent;color:#c98f8c;font-size:14px;line-height:1;cursor:pointer;font-family:inherit}
+.ign-del:hover{background:#f0dede;color:#c0392b}
 .path-btn{color:var(--text)}
 .path-btn:hover{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
 .btn{border:1px solid #ddd;border-radius:3px;padding:7px 14px;font-size:13px;color:#666;background:#fff}
@@ -328,17 +484,12 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .description{font-size:13px;color:#666;line-height:1.9;white-space:pre-wrap;word-break:break-word;margin:6px 0 16px}
 .meta-line{font-size:12px;color:#aaa;line-height:2;margin-bottom:4px}
 .detail-sep{height:1px;background:var(--line2);margin:22px 0}
-.stars{display:flex;gap:3px;align-items:center}
-.star{font-size:22px;color:#ddd;line-height:1;cursor:pointer}
-.star.on{color:#ffab2e}
-.rating-hint{font-size:12px;color:#aaa;margin-left:8px}
 .review-box{display:flex;flex-direction:column;gap:9px;margin:14px 0 18px}
 .review-box textarea{width:100%;min-height:74px;border:1px solid #ddd;border-radius:3px;padding:9px;resize:vertical;outline:none;font-size:13px}
 .review-box textarea:focus{border-color:var(--accent)}
 .review-box .row{display:flex;gap:9px;align-items:center}
 .review-item{border-top:1px solid var(--line2);padding:12px 0;font-size:13px}
 .review-item .rhead{display:flex;align-items:center;gap:9px;color:#999;font-size:12px;margin-bottom:5px}
-.review-item .rhead .score{color:#ffab2e}
 .review-item .rtext{color:#555;line-height:1.7;white-space:pre-wrap}
 .review-item .del{margin-left:auto;color:#ccc;cursor:pointer}
 .review-item .del:hover{color:#e55}
@@ -424,6 +575,9 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .form-row input[type=text]{flex:1;height:32px;border:1px solid #ddd;border-radius:3px;padding:0 10px;outline:none}
 .form-row input[type=text]:focus,.form-row select:focus{border-color:var(--accent)}
 .form-row select{height:32px;width:120px;border:1px solid #ddd;border-radius:3px;padding:0 8px;outline:none;background:#fff;color:#555;font-size:13px}
+/* 密码框右侧的小眼睛：固定 32px 方按钮，不跟着 input 拉宽 */
+.eye-btn{flex:0 0 auto;width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;color:#888}
+.eye-btn:hover{color:#555}
 .site-presets{display:flex;flex-wrap:wrap;gap:8px}
 .site-presets .chip.click{cursor:pointer}
 @media(max-width:820px){.grid{gap:10px}}
@@ -472,8 +626,21 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .toast{position:fixed;left:50%;bottom:36px;transform:translateX(-50%);background:#333;color:#fff;padding:9px 18px;border-radius:4px;font-size:13px;z-index:200;box-shadow:var(--shadow)}
 @media(max-width:1340px){.detail.has-bundle{grid-template-columns:minmax(240px,300px) minmax(0,1fr);gap:28px}.detail-parts{grid-column:1/-1}
   /* 分册占满整行时按 4 张一屏排，避免两张巨大卡片右侧留空。 */
-  .bundle-part{flex-basis:clamp(180px,calc((100% - 42px) / 4),320px)}}
-@media(max-width:820px){.detail{grid-template-columns:1fr;gap:24px}.detail.has-bundle{grid-template-columns:1fr}.detail-cover{max-width:300px}.top-actions .tool span,.sep-chevron{display:none}}
+  .bundle-part{flex-basis:clamp(180px,calc((100% - 42px) / 4),320px)}
+  /* 超宽封面在窄屏回退竖版布局，避免封面撑破窗口；高度按屏宽比例缩放。 */
+  .detail.wide-cover,.detail.has-bundle.wide-cover{grid-template-columns:minmax(0,1fr);gap:24px}
+  .detail.wide-cover>.detail-cover{max-width:min(100%,calc(470px * var(--wide-cover-ratio,2)))}
+  .detail.wide-cover>.detail-cover>img{height:auto}
+  .detail.wide-cover>.detail-cover>.detail-stack{height:auto;aspect-ratio:var(--wide-cover-ratio,2)}
+  .detail.wide-cover .bundle-part{flex-basis:clamp(180px,calc((100% - 42px) / 4),320px)}}
+@media(max-width:820px){.detail{grid-template-columns:1fr;gap:24px}.detail.has-bundle{grid-template-columns:1fr}.detail-cover{max-width:300px}
+  /* 编辑模式自定义宽度在窄屏退化为单列，宽度仍生效但不超过屏宽，避免溢出 */
+  .detail.custom-w,.detail.custom-w.has-bundle,.detail.custom-w.wide-cover,.detail.custom-w.has-bundle.wide-cover{grid-template-columns:minmax(0,1fr)}
+  .detail.custom-w>.detail-cover,.detail.custom-w.wide-cover>.detail-cover{max-width:min(100%,var(--cov-w,340px))}
+  .top-actions .tool span,.sep-chevron{display:none}
+.ign-list{margin-left:0}}
+/* 窄屏标题栏：按钮不挤压标题，收藏只留爱心 */
+@media(max-width:560px){.detail-head{gap:10px}.detail-edit-title{padding:7px 11px;font-size:12px}.detail-head-actions{gap:8px}.detail-fav{padding:7px 12px}.detail-fav span:not(.heart){display:none}}
 
 /* ---------- 设置：阅读背景颜色取色器与方案 ---------- */
 .color-picker{display:grid;grid-template-columns:200px 34px;column-gap:14px;row-gap:14px;width:248px;margin:12px 0}
@@ -543,6 +710,8 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .cmp-key{background:var(--accent-soft);border-radius:3px;padding:3px 5px;margin:-3px -5px}
 .cmp-key b{color:var(--accent)}
 .dup-card .card-del{font-size:15px}
+/* 失败库的「移出」按钮常显：这个 ↩ 是单部移出的唯一入口，藏在 hover 里没人找得到。 */
+.failed-card .card-del{opacity:1;background:rgba(255,255,255,.96)}
 
 /* 重复作品比对：编辑信息 / 并排内容预览 */
 .cmp-actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
@@ -596,7 +765,7 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
     linear-gradient(178deg,rgba(0,0,0,.34),transparent 42%,rgba(0,0,0,.48))}
 .bk-desk::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:0;
   box-shadow:inset 0 0 170px rgba(0,0,0,.72)}
-.bk-book{position:relative;width:min(96%,1480px);height:min(94%,980px);
+.bk-book{position:relative;width:min(99%,1900px);height:min(98%,1240px);
   transform-style:preserve-3d;z-index:1}
 /* 硬壳封面：纸页四周露出一圈；投影用 box-shadow（filter 会扁平化 3D，不能用） */
 .bk-board{position:absolute;top:0;bottom:0;width:50%;z-index:1;
@@ -605,20 +774,20 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .bk-board.left{left:0;border-radius:6px 1px 1px 6px}
 .bk-board.right{right:0;border-radius:1px 6px 6px 1px;
   background:linear-gradient(225deg,#433125,#241810 58%,#130c07)}
-.bk-board::after{content:"";position:absolute;inset:7px;border:1px solid rgba(214,174,124,.13);border-radius:3px}
+.bk-board::after{content:"";position:absolute;inset:5px;border:1px solid rgba(214,174,124,.13);border-radius:3px}
 /* 纸页堆叠的厚度 */
-.bk-stack{position:absolute;top:15px;bottom:15px;width:7px;z-index:2;
+.bk-stack{position:absolute;top:9px;bottom:9px;width:6px;z-index:2;
   background:repeating-linear-gradient(180deg,#e9e0cd 0 2px,#c8bca2 2px 3px,#f3ecdc 3px 5px);
   box-shadow:0 0 3px rgba(0,0,0,.4)}
-.bk-stack.left{left:8px;border-radius:2px 0 0 2px}
-.bk-stack.right{right:8px;border-radius:0 2px 2px 0}
+.bk-stack.left{left:5px;border-radius:2px 0 0 2px}
+.bk-stack.right{right:5px;border-radius:0 2px 2px 0}
 /* 左右纸页 */
-.bk-leaf{position:absolute;top:13px;bottom:13px;width:calc(50% - 13px);z-index:3;
+.bk-leaf{position:absolute;top:8px;bottom:8px;width:calc(50% - 8px);z-index:3;
   background:linear-gradient(#fcf8f0,#efe6d4);border-radius:2px;overflow:hidden;
   display:flex;align-items:center;justify-content:center}
-.bk-leaf.left{left:15px;box-shadow:inset -16px 0 24px -16px rgba(74,48,22,.5),1px 0 2px rgba(0,0,0,.3)}
-.bk-leaf.right{right:15px;box-shadow:inset 16px 0 24px -16px rgba(74,48,22,.5),-1px 0 2px rgba(0,0,0,.3)}
-.bk-paper{width:100%;height:100%;box-sizing:border-box;padding:9px;
+.bk-leaf.left{left:9px;box-shadow:inset -16px 0 24px -16px rgba(74,48,22,.5),1px 0 2px rgba(0,0,0,.3)}
+.bk-leaf.right{right:9px;box-shadow:inset 16px 0 24px -16px rgba(74,48,22,.5),-1px 0 2px rgba(0,0,0,.3)}
+.bk-paper{width:100%;height:100%;box-sizing:border-box;padding:3px;
   display:flex;align-items:center;justify-content:center;
   background:repeating-linear-gradient(0deg,rgba(120,95,60,.012) 0 1px,transparent 1px 4px)}
 .bk-paper img{max-width:100%;max-height:100%;object-fit:contain;display:block;
@@ -631,21 +800,31 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
   background:linear-gradient(90deg,transparent,rgba(46,28,13,.42) 26%,rgba(12,7,3,.8) 49%,rgba(46,28,13,.42) 72%,transparent)}
 .bk-spine::after{content:"";position:absolute;inset:0;
   background:linear-gradient(180deg,transparent,rgba(255,236,200,.07) 48%,transparent)}
-/* 翻动中的纸页（3D） */
-.bk-flip{position:absolute;top:13px;bottom:13px;width:calc(50% - 13px);z-index:6;
+/* 翻动中的纸页（3D）—— 尺寸与 .bk-leaf 严格对齐，否则翻页会错位 */
+.bk-flip{position:absolute;top:8px;bottom:8px;width:calc(50% - 8px);z-index:6;
   transform-style:preserve-3d;will-change:transform;pointer-events:none}
-.bk-flip.on-right{right:15px;transform-origin:left center}
-.bk-flip.on-left{left:15px;transform-origin:right center}
+.bk-flip.on-right{right:9px;transform-origin:left center}
+.bk-flip.on-left{left:9px;transform-origin:right center}
 .bk-face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;
   background:linear-gradient(#fcf8f0,#efe6d4);border-radius:2px;overflow:hidden;
   display:flex;align-items:center;justify-content:center;
   box-shadow:0 0 18px rgba(0,0,0,.28)}
 .bk-face.back{transform:rotateY(180deg)}
-.bk-face .bk-paper{padding:9px}
+.bk-face .bk-paper{padding:3px}
 .bk-flip.on-right .bk-face.front{box-shadow:inset 16px 0 24px -16px rgba(74,48,22,.5),0 0 18px rgba(0,0,0,.3)}
 .bk-flip.on-left .bk-face.front{box-shadow:inset -16px 0 24px -16px rgba(74,48,22,.5),0 0 18px rgba(0,0,0,.3)}
 .bk-flip .bk-face::after{content:"";position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(90deg,rgba(0,0,0,.16),transparent 22%,transparent 78%,rgba(0,0,0,.1))}
+/* 翻卷中的纸面：明暗随角度变化 + 一道扫过的反光，让纸页不再像一块刚性平板 */
+.bk-tone,.bk-sheen{position:absolute;inset:0;pointer-events:none;opacity:0;z-index:2}
+.bk-tone{background:linear-gradient(90deg,rgba(38,24,10,.52),rgba(38,24,10,.14) 46%,transparent 72%)}
+.bk-flip.on-left .bk-tone{background:linear-gradient(270deg,rgba(38,24,10,.52),rgba(38,24,10,.14) 46%,transparent 72%)}
+/* 不用 mix-blend-mode：它会让合成层在 backface 翻转时透出上一页，造成频闪 */
+.bk-sheen{background:linear-gradient(100deg,transparent 30%,rgba(255,250,232,.55) 50%,transparent 70%)}
+/* 翻页掠过中缝时，书脊内侧的暗影随之加深再退去 */
+.bk-gutter{position:absolute;top:8px;bottom:8px;left:50%;width:130px;
+  transform:translateX(-50%);z-index:4;pointer-events:none;opacity:0;
+  background:linear-gradient(90deg,transparent,rgba(22,13,5,.55) 50%,transparent)}
 .reader-stage.book-mode .reader-hit{z-index:9;background:transparent}
 .reader-stage.book-mode .reader-hit:hover{background:rgba(255,255,255,.025)}
 .reader-stage.book-mode.fit{overflow:hidden}
@@ -692,9 +871,7 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .reader.full.show-top .reader-bar{transform:translateY(0);opacity:1;pointer-events:auto}
 .reader.full.show-bottom .reader-seek,.reader.full.show-bottom .reader-foot{transform:translateY(0);opacity:1;pointer-events:auto}
 
-/* ---- 推荐阅读链：返回上一本 / 一次性返回提示 ---- */
-.detail-back.rec-back{color:var(--accent);margin-right:18px}
-.detail-back.rec-back:hover{color:var(--accent);text-decoration:underline}
+/* ---- 推荐阅读：一次性「返回刚才阅读」提示 ---- */
 .rec-return-hint{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 12px;margin-bottom:12px;
   background:var(--accent-soft);border:1px solid #ffd9ba;border-radius:4px;font-size:12px;color:#7a4a20}
 .rec-return-hint b{color:var(--accent)}
@@ -743,4 +920,16 @@ kbd{font-family:inherit;border:1px solid var(--line);border-bottom-width:2px;bor
 .clip-log-row span{color:var(--muted);font-size:11px}
 .clip-err{padding:10px 12px;border-radius:5px;background:#fff4f2;border:1px solid #ffd6cd;color:#a3352a;font-size:13px;line-height:1.7}
 .clip-help p{font-size:13px;line-height:1.8;margin:0 0 12px;color:#444}
+
+/* ---- 耗时操作遮罩：刷新/添加文件量大时模糊页面并在中心转圈 ---- */
+.busy-overlay{position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;
+  background:rgba(255,255,255,.42);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  animation:busyFade .16s ease-out}
+@keyframes busyFade{from{opacity:0}to{opacity:1}}
+.busy-box{display:flex;flex-direction:column;align-items:center;gap:13px;padding:24px 30px;border-radius:12px;
+  background:rgba(255,255,255,.92);border:1px solid rgba(0,0,0,.06);box-shadow:0 10px 36px rgba(0,0,0,.18)}
+.busy-spinner{width:42px;height:42px;border:4px solid var(--line);border-top-color:var(--accent);border-radius:50%;
+  animation:busySpin .75s linear infinite}
+@keyframes busySpin{to{transform:rotate(360deg)}}
+.busy-text{font-size:13px;color:#555;letter-spacing:.3px;white-space:nowrap}
 
