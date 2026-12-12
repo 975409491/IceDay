@@ -1,14 +1,8 @@
 node_modules/
 data/*.json
 data/*.json.bak
-data/*.bak
-data/*.txt
-data/thumbs/
-duplicates/
-failed/
 *.log
 .DS_Store
 Thumbs.db
 .tmp-test/
 .workbuddy/
-delete/
