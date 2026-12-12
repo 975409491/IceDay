@@ -85,6 +85,15 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .section h2::before{content:"";width:3px;height:14px;background:var(--accent);border-radius:2px}
 .section .more{font-weight:400;font-size:12px;color:#aaa;margin-left:auto}
 .grid{display:grid;grid-template-columns:repeat(var(--cols,8),minmax(0,1fr));gap:20px;align-content:start}
+/* 收藏夹分页栏：每页容量按列数×行数计算 */
+.pager{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:28px 0 8px;padding-top:16px;border-top:1px solid var(--line2)}
+.page-btn{min-width:32px;height:30px;padding:0 9px;border:1px solid #ddd;border-radius:3px;background:#fff;font-size:12px;color:#666}
+.page-btn.arrow{padding:0 11px}
+.page-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.page-btn.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.page-btn:disabled{color:#c4c4c4;background:#fafafa;cursor:default}
+.page-ellipsis{width:20px;text-align:center;color:#aaa;font-size:12px}
+.pager-info{margin-left:auto;font-size:12px;color:var(--muted)}
 .card{width:100%;background:#fff;border:1px solid #e8e8e8;border-radius:2px;box-shadow:var(--shadow);overflow:hidden;transition:box-shadow .15s,transform .15s;cursor:pointer;container-type:inline-size}
 .card:hover{box-shadow:0 3px 12px rgba(0,0,0,.16);transform:translateY(-2px)}
 .card-cover{position:relative;aspect-ratio:136/190;background:#f6f6f6;overflow:hidden}
