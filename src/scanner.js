@@ -2,7 +2,22 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isImage, naturalCompare, idFrom, uniq, normalizePath } = require('./util');
+const { isImage, naturalCompare, idFrom, uniq, normalizePath, isAppDir, isUnder } = require('./util');
+
+const APP_ROOT = path.join(__dirname, '..');
+const DUP_DIR = path.join(APP_ROOT, 'duplicates');
+const DEL_DIR = path.join(APP_ROOT, 'delete');
+
+/**
+ * 软件安装目录内放的是程序文件、缓存、缩略图，不是漫画。把它们当作品收录，
+ * 全选删除时会直接移走 src/、data/、public/ 导致软件损坏，必须跳过。
+ * 例外：duplicates/（检视库）与 delete/（回收站）里确实是漫画，照常扫描。
+ * 书库根若选了软件目录本身或其父级，这两种情况都能正确跳过程序目录。
+ */
+function isReservedAppPath(full) {
+  if (!isAppDir(full)) return false;
+  return !isUnder(full, DUP_DIR) && !isUnder(full, DEL_DIR);
+}
 
 /** Extract bracket blocks such as 【xx】, [xx], (xx). */
 function bracketBlocks(name) {
@@ -110,6 +125,11 @@ function scanRoot(root) {
   if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
     return { entries, errors: ['文件夹不存在或不是有效目录：' + root] };
   }
+  // 整个软件安装目录（或它的程序子目录）不能作为书库：下面的 collectPages 会把
+  // src/、data/thumbs/、public/ 里的图标与缓存图当漫画页，删除时会移走程序文件。
+  if (isReservedAppPath(abs)) {
+    return { entries, errors: ['这是软件程序目录，不能添加为漫画书库'] };
+  }
   let dirs;
   try {
     dirs = fs.readdirSync(abs, { withFileTypes: true })
@@ -119,6 +139,8 @@ function scanRoot(root) {
 
   for (const name of dirs) {
     const full = path.join(abs, name);
+    // 程序目录（软件安装目录内）一律跳过：里面的图片是图标/缩略图/缓存，不是漫画
+    if (isReservedAppPath(full)) continue;
     const { pages, chapters } = collectPages(full);
     if (!pages.length) continue;
     const meta = parseFolderName(name);
