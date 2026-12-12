@@ -19,16 +19,17 @@ function tagList(c) {
  * 稀有标签权重更高（idf = log(1 + N/df)），避免「中国翻訳」这类通用标签刷屏；
  * 排序稳定可复现：共同标签数 → 加权分数 → 评分 → 添加时间 → id。
  * 只推荐未失联且至少有一个共同标签的作品；结果不含 target 自身。
+ * @param {string[]} [overrideTags] 目标标签覆盖：合集用它自己的标签为空，改传各分册标签的并集来参与相似度。
  * @returns {Array<{comic: object, sharedCount: number, sharedTags: string[], similarity: number}>}
  */
-function recommend(target, comics) {
+function recommend(target, comics, overrideTags) {
   if (!target) return [];
   const pool = comics.filter(c => !c.lost);
   const keys = new Map(pool.map(c => [c.id, tagList(c)]));
   const N = pool.length;
   const df = new Map();
   for (const list of keys.values()) for (const t of list) df.set(t.key, (df.get(t.key) || 0) + 1);
-  const own = keys.get(target.id) || tagList(target);
+  const own = overrideTags ? tagList({ tags: overrideTags }) : (keys.get(target.id) || tagList(target));
   if (!own.length) return [];
   const ownMap = new Map(own.map(t => [t.key, t.label]));
 
