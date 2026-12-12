@@ -2,9 +2,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const store = require('./store');
 const { scanRoot, browseFolders, collectPages, parseFolderName } = require('./scanner');
-const { comicFromEntry, applyMetadata, enrich, fetchOnline, parse18ComicHtml, parseMetadataHtml, isSiteName } = require('./metadata');
+const { comicFromEntry, applyMetadata, enrich, fetchOnline, parse18ComicHtml, parseMetadataHtml, isSiteName, guessAlbumId } = require('./metadata');
 const { sendJson, readBody, normalizePath, uniq, nowISO, idFrom, isImage, naturalCompare, APP_ROOT, isAppDir, isUnder } = require('./util');
 const { recycleIds, listRecycle, restoreIds, purgeIds, DELETE_DIR } = require('./recycle');
 const { sameWork, findDuplicates, moveDuplicates, listDuplicates, restoreDuplicates, deleteDuplicates, replaceKeeper, ensureFolder, adoptOrphans, compareDuplicate, healDuplicates, duplicateStatus, DUPLICATES_DIR } = require('./duplicates');
@@ -12,6 +13,8 @@ const { FAILED_DIR, LIST_FILE: FAILED_LIST_FILE, inFailedDir, ensureFolder: ensu
 const { HABITS, HABIT_IDS } = require('./habits');
 const { recommend } = require('./recommend');
 const { thumbUrl, thumbPath, queueThumbs, makeThumb } = require('./thumbs');
+const { applyProxy, detectSystemProxy, detectProxyAuto, normalize: normalizeProxy, probe: probeProxy } = require('./proxy');
+const archive = require('./archive');
 
 const previewRoots = new Set();
 const DUP_DIR = path.join(APP_ROOT, 'duplicates');
@@ -85,7 +88,7 @@ function bootstrapPayload() {
           ...f,
           name: f.name || path.basename(f.path),
           level: f.level || 2,
-          count: store.comics.filter(c => !c.lost && inFolder(c, f.path)).length
+          count: store.comics.filter(c => !c.lost && !c.inBundleId && inFolder(c, f.path)).length
         })),
         collections: collectionsPayload(),
         shelfTags: store.shelfTags,
@@ -104,35 +107,106 @@ function bootstrapPayload() {
     folders: p.folders.map(f => ({ ...f, exists: fs.existsSync(f.path) })),
     stats: { ...store.stats(DELETE_DIR), recycleCount: listRecycle().count,
       failedCount: store.comics.filter(c => c.inFailed).length,
+      dupCount: store.comics.filter(c => c.inDuplicates && !c.lost).length,
       missingFolders: p.folders.filter(f => !fs.existsSync(f.path)).length }
   };
 }
 
 /** 批量抓取：只处理有禁漫号、且尚未从禁漫天堂抓取过的作品。 */
-const batchFetch = { running: false, total: 0, done: 0, updated: 0, failed: 0, markedFailed: 0, errors: [], startedAt: '', aborted: '', canceled: false, cancelRequested: false };
+const batchFetch = { running: false, total: 0, done: 0, updated: 0, failed: 0, markedFailed: 0, errors: [], startedAt: '', startedMs: 0, aborted: '', canceled: false, cancelRequested: false, scope: 'pending', current: '', recent: [] };
 function batchPending() {
   // 失联作品的文件夹已不存在；已归到失败栏的等用户处理完再说，不必重复抓。
   return store.comics.filter(c => !c.lost && !c.inFailed && c.code && !c.metaFetchedAt && c.metaSource !== 'online');
 }
+/** 失败库里可重抓的作品：含被软件错误（站点地址失效等）误标的，只要有禁漫号就能重抓。 */
+function batchFailedTargets() {
+  return store.comics.filter(c => c.inFailed && !c.lost && c.code);
+}
 function batchStatus() {
+  // 实时速度/预计剩余：让用户看清「在动、还要多久」，不再只看到停滞的数字。
+  const elapsedMs = batchFetch.running && batchFetch.startedMs ? Date.now() - batchFetch.startedMs : 0;
+  const speed = elapsedMs > 2000 && batchFetch.done ? batchFetch.done / (elapsedMs / 1000) : 0;
+  const remaining = speed > 0 && batchFetch.total > batchFetch.done
+    ? Math.ceil((batchFetch.total - batchFetch.done) / speed) : 0;
   return {
     running: batchFetch.running, total: batchFetch.total, done: batchFetch.done,
     updated: batchFetch.updated, failed: batchFetch.failed,
     markedFailed: batchFetch.markedFailed,
     errors: batchFetch.errors.slice(-5), startedAt: batchFetch.startedAt,
     aborted: batchFetch.aborted || '', canceled: batchFetch.canceled,
-    pending: batchPending().length, listFile: FAILED_LIST_FILE
+    scope: batchFetch.scope || 'pending',
+    current: batchFetch.current || '', recent: batchFetch.recent.slice(-6),
+    elapsedMs, speed: Number(speed.toFixed(2)), etaSec: remaining,
+    pending: batchPending().length, failedPending: batchFailedTargets().length, listFile: FAILED_LIST_FILE,
+    // 左栏徽标读的是启动时的 boot 快照，抓取中失败数会变；随进度一起回传，前端实时同步。
+    failedCount: store.comics.filter(c => c.inFailed).length
   };
 }
+function startBatch(targets, scope = 'pending') {
+  Object.assign(batchFetch, { running: true, total: targets.length, done: 0, updated: 0, failed: 0, markedFailed: 0, errors: [], startedAt: nowISO(), startedMs: Date.now(), aborted: '', canceled: false, cancelRequested: false, scope, current: '', recent: [] });
+  runBatchFetch(targets).catch(e => {
+    batchFetch.running = false;
+    batchFetch.errors.push({ error: e.message || '批量抓取异常' });
+  });
+  return { started: true, total: targets.length, scope };
+}
+/** 只重抓失败库里指定的作品（缺省为全部）：先清标记，再抓这一批，不掺入全库待抓取件。 */
+function startFailedRetry(ids) {
+  const allFailed = batchFailedTargets();
+  const want = new Set((Array.isArray(ids) && ids.length ? ids : allFailed.map(c => c.id)).map(String));
+  const targets = allFailed.filter(c => want.has(String(c.id)));
+  if (!targets.length) return { started: false, total: 0, scope: 'failed', message: '失败库里没有可重抓的作品' };
+  const r = restoreFailed(targets.map(c => c.id));
+  return { ...startBatch(targets, 'failed'), restored: r.restored.length };
+}
+
+/**
+ * 抓取成功后把本地文件夹重命名为抓到的作品名（用户要求：抓到的必正确，可覆盖原命名）。
+ * 只改磁盘目录名与该 comic 的派生字段，id 保持不变（书签/合集/书评都按 id 引用）。
+ * 改名失败只记日志、不影响已经抓取成功的元数据。
+ */
+function renameComicFolderToTitle(c, title) {
+  const name = archive.safeFolderName(title);
+  if (!name || !c.path || c.lost || c.inBundleId || isReservedAppPath(c.path)) return false;
+  const cur = path.basename(c.path);
+  if (cur === name) return false; // 已经是作品名，不动
+  if (!fs.existsSync(c.path) || !fs.statSync(c.path).isDirectory()) return false;
+  const dest = archive.uniqueDest(path.join(path.dirname(c.path), name));
+  if (dest === c.path) return false;
+  try {
+    archive.moveFolder(c.path, dest);
+    const { pages, chapters } = collectPages(dest);
+    c.path = dest; c.folderPath = dest; c.folderName = path.basename(dest);
+    // folderRoot 不变（同一父目录），id 不变（引用稳定性）。
+    if (pages.length) { c.cover = pages[0]; c.pageCount = pages.length; c.chapters = chapters; }
+    c.renamedFrom = cur;
+    return true;
+  } catch (e) {
+    console.error('重命名文件夹失败（元数据已保存）', c.id, e.message);
+    return false;
+  }
+}
+
 async function runBatchFetch(targets) {
+  let consecutiveNotFound = 0;  // 连续「搜不到禁漫号」计数：站点坏掉时整批都会这样
+  const markedThisRun = [];      // 本次已归入失败栏的 id，站点级失败时整批撤销
+  let lastSaveAt = Date.now();
+  // 3MB 的 library.json 每部全量重写是主要卡顿源；改为按时间合并落盘，结束/中止时兜底强写。
+  const flush = force => {
+    if (force || Date.now() - lastSaveAt >= 1500) { store.save(); lastSaveAt = Date.now(); }
+  };
+  const finish = () => { batchFetch.current = ''; batchFetch.running = false; flush(true); };
   for (const c of targets) {
     // 每部之间检查一次取消请求：不打断正在进行的单个请求，但不会再抓下一部。
     if (batchFetch.cancelRequested) {
       batchFetch.canceled = true;
       batchFetch.aborted = '已手动取消';
-      batchFetch.running = false;
+      finish();
       return;
     }
+    const label = c.title || c.folderName || c.code;
+    batchFetch.current = `${label}（${c.code}）`;
+    const startedMs = Date.now();
     try {
       const remote = await fetchOnline(c.code, store.settings, { strict: true, force: true });
       if (!remote) throw new Error('未解析到作品信息');
@@ -140,34 +214,257 @@ async function runBatchFetch(targets) {
       c.metaFetchedAt = nowISO(); // 标记为已抓取，批量抓取据此跳过，手工编辑来源后也不重复抓
       if (remote.publishDate) c.publishDate = remote.publishDate;
       if (remote.code) c.code = remote.code;
+      // 失败库重抓 / 压缩包导入件成功后，把本地文件夹重命名为抓到的作品名。
+      if ((batchFetch.scope === 'failed' || c.archiveImported) && remote.title) {
+        const renamed = renameComicFolderToTitle(c, remote.title);
+        if (renamed) c.archiveImported = true;
+      }
       batchFetch.updated++;
+      consecutiveNotFound = 0;    // 有一部成功，说明站点是通的
+      batchFetch.recent.push({ ok: true, title: label, code: c.code, ms: Date.now() - startedMs, detail: remote.title || '已抓到字段' });
     } catch (e) {
       batchFetch.failed++;
       const err = e.message || '抓取失败';
       batchFetch.errors.push({ id: c.id, title: c.title || c.folderName, code: c.code, error: err });
-      // 失败件只打标记归到左栏「抓取失败库」，文件夹留在原书库；名单同步重写。
+      batchFetch.recent.push({ ok: false, title: label, code: c.code, ms: Date.now() - startedMs, detail: err });
+      const siteLevel = !!e.siteFailure || /HTTP 403|请求超时|被拦截|站点暂不可达|Cloudflare|触发了验证/i.test(err);
+      const notFound = /搜不到禁漫号|没有禁漫号.*详情页/i.test(err);
+      // 连续 5 部都「搜不到禁漫号」= 站点失效/页面改版，概率远大于 5 部作品同时下架：
+      // 立即停止整批，撤销本次误标（作品回到待抓取列表），别把整批都塞进失败库。
+      if (siteLevel || (notFound && ++consecutiveNotFound >= 5)) {
+        if (markedThisRun.length) {
+          try { restoreFailed(markedThisRun); } catch (undoErr) { console.error('撤销误标失败', undoErr.message); }
+          batchFetch.markedFailed = 0;
+        }
+        batchFetch.aborted = siteLevel ? err
+          : `连续 ${consecutiveNotFound} 部都提示「站点上搜不到禁漫号」，判断为站点地址失效或页面结构改版，已停止。请在「设置 → 站点地址」换成浏览器能打开的域名后重试（本次失败的作品已留在待抓取列表，未归入失败库）。`;
+        finish();
+        return;
+      }
+      if (!notFound) consecutiveNotFound = 0;
+      // 单部确实找不到：只打标记归到左栏「抓取失败库」，文件夹留在原书库；名单同步重写。
       try {
         const r = markFailed([c.id], err);
         batchFetch.markedFailed += r.marked.length;
+        markedThisRun.push(c.id);
       } catch (markErr) { console.error('归类失败件失败', markErr.message); }
-      // 站点整体不可达时立即中止整批：逐部重试只会拖死客户端，未完成作品仍留在待抓取列表。
-      // 用 fetchOnline 的显式标记判断，别靠错误消息文本（提示里含「更换站点地址」会误伤单部找不到）。
-      if (e.siteFailure || /HTTP 403|请求超时|被拦截|站点暂不可达/i.test(err)) {
-        batchFetch.aborted = err;
-        batchFetch.running = false;
-        return;
-      }
     }
     batchFetch.done++;
-    store.save(); // 每部都落盘，中途退出也不丢已抓到的元数据
+    if (batchFetch.recent.length > 12) batchFetch.recent = batchFetch.recent.slice(-12);
+    flush(); // 合并落盘：中途退出最多丢 1.5 秒内的进度，结束时会强写一次
   }
-  batchFetch.running = false;
+  finish();
+}
+
+/**
+ * 把单个压缩包解压 → 按禁漫号抓取 → 重命名文件夹 → 入库。
+ * 全自动执行（用户已确认）：抓到就用作品名做文件夹名并写回元数据；抓不到就解压后
+ * 归入失败库，文件夹保留压缩包名，等失败库重抓成功时再改名。
+ * 返回 { ok, status, title, folder, reason }，不抛异常。
+ */
+async function importArchive(a, root, settings, skipDuplicates) {
+  const result = { name: a.name, code: a.code, ok: false, status: '', title: '', folder: '', reason: '' };
+  if (!a.code) {
+    result.status = 'nocode';
+    result.reason = '压缩包名里没有禁漫号，跳过抓取';
+    return result;
+  }
+  // 已入库（同一 code 且目录仍在书库内）：不重复解压，避免同名作品堆积。
+  const dup = store.comics.find(c => !c.lost && c.code === a.code && isUnder(c.path || '', root));
+  if (dup) {
+    result.status = 'duplicate';
+    result.reason = '书库中已有同禁漫号作品，跳过';
+    result.folder = dup.path;
+    return result;
+  }
+
+  // 解压先落到系统临时目录，杜绝压缩包内 ../ 路径穿越直接写进书库。
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'iceday-unzip-'));
+  try {
+    await archive.extractArchive(a.path, tmp);
+    const comicRoot = archive.findComicFolder(tmp);
+    if (!comicRoot) throw new Error('压缩包里没有找到漫画图片');
+
+    // 抓取元数据：失败不阻断，走「解压 + 归入失败库」分支。
+    let remote = null, fetchErr = '';
+    try {
+      remote = await fetchOnline(a.code, settings, { strict: true, force: true });
+      if (!remote) throw new Error('未解析到作品信息');
+    } catch (e) { fetchErr = e.message || '抓取失败'; }
+
+    // 目标文件夹名：抓到用作品名（必正确，可覆盖原名）；抓不到沿用压缩包名。
+    const folderName = remote && remote.title
+      ? archive.safeFolderName(remote.title)
+      : archive.safeFolderName(path.basename(a.name).replace(archive.ARCHIVE_RE, '')) || a.name.replace(archive.ARCHIVE_RE, '');
+    const dest = archive.uniqueDest(path.join(a.dir, folderName));
+    archive.moveFolder(comicRoot, dest);
+    result.folder = dest;
+
+    // 用解压后的真实文件夹构造入库记录（章节、页数、封面都来自磁盘事实）。
+    const { pages, chapters } = collectPages(dest);
+    if (!pages.length) throw new Error('解压后没有可读取的图片');
+    const entry = {
+      id: idFrom(dest.toLowerCase()), path: dest, folderName: path.basename(dest),
+      title: folderName, code: a.code, bracketTags: [],
+      cover: pages[0], pageCount: pages.length, pages, chapters
+    };
+    let comic;
+    const lost = store.comics.find(c => c.lost && (c.id === entry.id || sameWork(entry, c)));
+    if (lost) {
+      comic = lost;
+      delete lost.lost; delete lost.recycledPath; delete lost.recycledAt;
+    } else {
+      const existing = store.comics.find(c => !c.lost && (c.id === entry.id || sameWork(entry, c)));
+      if (existing && skipDuplicates) {
+        result.status = 'duplicate';
+        result.reason = '书库中已有同名作品，跳过';
+        return result;
+      }
+      comic = comicFromEntry(entry);
+    }
+    if (remote) {
+      applyMetadata(comic, remote, 'online', { replaceLists: true });
+      comic.title = remote.title || folderName; // 用户明确：抓到的作品名覆盖原命名
+      if (remote.publishDate) comic.publishDate = remote.publishDate;
+      if (remote.code) comic.code = remote.code;
+      comic.metaFetchedAt = nowISO();
+      result.title = comic.title;
+    }
+    comic.path = dest; comic.folderPath = dest; comic.folderName = path.basename(dest);
+    comic.folderRoot = root; comic.cover = pages[0]; comic.pageCount = pages.length; comic.chapters = chapters;
+    comic.archiveImported = true; // 标记来自压缩包，失败库重抓成功时要重命名文件夹
+    store.upsertComic(comic);
+
+    if (remote) {
+      result.ok = true; result.status = 'ok';
+    } else {
+      // 抓不到：解压完成、作品已入库，归入失败库等待重抓（重抓成功会重命名文件夹）。
+      markFailed([comic.id], fetchErr || '按禁漫号抓取失败，已先解压，重抓成功后会自动重命名文件夹');
+      result.status = 'failed';
+      result.reason = fetchErr;
+    }
+    return result;
+  } catch (e) {
+    result.status = 'error';
+    result.reason = e.message || '解压失败';
+    return result;
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) {}
+  }
 }
 
 /** 禁漫天堂页面用专用选择器，其他页面走通用解析。 */
 function parseMetadataAny(html, code) {
-  return /album_photo_cover|data-type\s*=\s*["'](?:tags?|author|actor)["']|id=["'](?:book-name|intro-block)["']/i.test(html || '')
+  return /album_photo_cover|data-type\s*=\s*["'](?:tags?|author|actor|works?)["']|id=["'](?:book-name|intro-block)["']/i.test(html || '')
     ? parse18ComicHtml(html, code) : parseMetadataHtml(html, code);
+}
+
+/* ---------------- 剪贴板导入：不依赖联网的可靠抓取通道 ---------------- */
+/**
+ * 直接读系统剪贴板。后端服务跑在 Electron 主进程里（desktop/main.js 直接 require server.js），
+ * 所以用主进程的 clipboard 读，不需要渲染进程权限、不需要 IPC、也不弹授权框。
+ * 纯 Node（命令行/测试）读不到时返回空，由前端把 HTML 放进请求体传进来。
+ */
+function readClipboardHtml() {
+  try {
+    if (!process.versions.electron) return '';
+    const { clipboard } = require('electron');
+    const rich = clipboard.readHTML ? String(clipboard.readHTML() || '') : '';
+    if (rich && rich.length > 200) return rich;
+    const txt = clipboard.readText ? String(clipboard.readText() || '') : '';
+    if (txt && /<html|<div|data-type=|album_photo_cover|<a\b/i.test(txt)) return txt;
+  } catch (_) { /* 非 Electron 或剪贴板不可用 */ }
+  return '';
+}
+
+const CLIP_CHALLENGE_RE = /Just a moment|cf-challenge|challenge-platform|cf-browser-verification|Attention Required|403 Forbidden|Verifying you are human|正在验证|安全检查/i;
+const normCode = s => String(s || '').trim().replace(/^JM/i, '').replace(/^0+/, '');
+
+/** 给前端展示「这次到底抓到了什么」的字段摘要。 */
+function clipMetaBrief(meta) {
+  return {
+    title: meta.title || '', albumId: meta.albumId || meta.code || '',
+    tags: meta.tags || [], authors: meta.authors || [], characters: meta.characters || [], works: meta.works || [],
+    description: String(meta.description || '').slice(0, 400),
+    publishDate: meta.publishDate || '', uploader: meta.uploader || ''
+  };
+}
+
+/**
+ * 把剪贴板里的作品页 HTML 解析成元数据，自动认出是哪部作品并写回本地库。
+ * 匹配顺序：指定作品（详情页）→ 禁漫号 → 标题精确匹配；全程做同号校验防串名。
+ */
+function importFromClipboard(body) {
+  const html = String(body.html || readClipboardHtml() || '').trim();
+  if (!html) return { ok: false, reason: 'empty', error: '剪贴板里没有页面内容：请先在浏览器打开作品详情页，按 Ctrl+A 后 Ctrl+C 复制整页，再切回软件按快捷键' };
+  if (html.length < 300) return { ok: false, reason: 'too_short', error: '剪贴板内容太短，不像作品页面（请复制整页，而不是只选中一小段文字）' };
+  if (CLIP_CHALLENGE_RE.test(html.slice(0, 6000))) {
+    return { ok: false, reason: 'challenge', error: '剪贴板里是 Cloudflare 验证页，请在浏览器里等作品内容真正加载出来后再复制' };
+  }
+
+  const albumId = guessAlbumId(html);
+  let meta;
+  try { meta = parseMetadataAny(html, albumId); }
+  catch (e) {
+    // 剪贴板可能只是页面片段（没有封面 / 详情页结构标记），严格校验会误判。
+    // 只要页面里带禁漫的 data-type 区块，就宽松解析一次；同号校验在下面照常做，不放水。
+    try {
+      meta = /data-type\s*=\s*["'](?:tags?|author|actor|works?)["']|album_photo_cover/i.test(html)
+        ? parse18ComicHtml(html, albumId, { lenient: true }) : null;
+    } catch (_) { meta = null; }
+    if (!meta) return { ok: false, reason: 'parse', error: '解析页面失败：' + (e.message || '页面结构无法识别') };
+  }
+  if (!meta.title && !(meta.tags || []).length && !(meta.characters || []).length) {
+    return { ok: false, reason: 'no_fields', error: '这个页面里没解析出作品信息（可能是列表页/登录页），请复制作品详情页本身', meta: clipMetaBrief(meta) };
+  }
+
+  let comic = null, matchedBy = '';
+  const targetId = String(body.targetId || '');
+  if (targetId) {
+    const t = store.comic(targetId);
+    if (!t) return { ok: false, reason: 'target_missing', error: '指定的作品不存在' };
+    const tcode = normCode(t.code);
+    if (albumId && tcode && tcode !== albumId) {
+      return { ok: false, reason: 'mismatch', error: `页面是禁漫号 ${albumId} 的作品，但当前作品是 ${tcode}，为避免串名已停止导入。请复制与当前作品一致的页面`, albumId, targetCode: tcode, meta: clipMetaBrief(meta) };
+    }
+    comic = t; matchedBy = albumId ? '当前作品（同号已核对）' : '当前作品';
+  }
+  if (!comic && albumId) {
+    const hits = store.comics.filter(c => !c.lost && !c.inDuplicates && normCode(c.code) === albumId);
+    if (hits.length === 1) { comic = hits[0]; matchedBy = '禁漫号'; }
+    else if (hits.length > 1) {
+      return { ok: false, reason: 'ambiguous', error: `库里有 ${hits.length} 部作品的禁漫号都是 ${albumId}，请打开对应作品的详情页再导入`, albumId, meta: clipMetaBrief(meta) };
+    }
+  }
+  if (!comic && meta.title) {
+    const flat = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+    const hits = store.comics.filter(c => !c.lost && !c.inDuplicates && flat(c.title) === flat(meta.title));
+    if (hits.length === 1) { comic = hits[0]; matchedBy = '标题'; }
+  }
+  if (!comic) {
+    return { ok: false, reason: 'no_match', albumId, meta: clipMetaBrief(meta),
+      error: `库里没有找到这部作品${albumId ? '（禁漫号 ' + albumId + '）' : ''}${meta.title ? '「' + meta.title + '」' : ''}。请先打开对应作品的详情页再导入，或确认复制的是该作品的页面` };
+  }
+  const ccode = normCode(comic.code);
+  if (albumId && ccode && ccode !== albumId) {
+    return { ok: false, reason: 'mismatch', error: `页面是禁漫号 ${albumId}，库里这部是 ${ccode}，为避免串名已停止导入`, albumId, targetCode: ccode, meta: clipMetaBrief(meta) };
+  }
+
+  // 之前被误判进失败库的，导入成功即移出（虚拟分类，文件从未移动）。
+  const clearedFailed = !!comic.inFailed;
+  if (clearedFailed) restoreFailed([comic.id]);
+  applyMetadata(comic, meta, 'html', { replaceLists: true });
+  if (meta.publishDate) comic.publishDate = meta.publishDate;
+  comic.metaFetchedAt = nowISO(); // 之后批量抓取会跳过这部，不再重复联网
+  store.upsertComic(comic);
+  store.save();
+
+  return {
+    ok: true, matchedBy, albumId, clearedFailed,
+    comic: publicComic(comic, true), meta: clipMetaBrief(meta),
+    counts: { tags: (meta.tags || []).length, authors: (meta.authors || []).length,
+      characters: (meta.characters || []).length, works: (meta.works || []).length }
+  };
 }
 
 /** 整行对齐的页区间：每页只取完整的行，尾部不足一行的余数单独送到下一页。 */
@@ -184,7 +481,7 @@ function alignedRanges(total, cols, limit) {
 
 /** 作品是否属于某个书库根目录。 */
 function collectionsPayload() {
-  return store.collections.map(c => ({ ...c, count: store.comics.filter(x => !x.lost && x.favorite && (x.collectionId || 'default') === c.id).length }));
+  return store.collections.map(c => ({ ...c, count: store.comics.filter(x => !x.lost && !x.inBundleId && x.favorite && (x.collectionId || 'default') === c.id).length }));
 }
 
 function inFolder(c, root) {
@@ -241,14 +538,103 @@ function uniqueFolderDest(base) {
 }
 
 function publicComic(c, withPages = false) {
-  const o = Object.assign({}, c);
+  // 合集的标签/作者/登场人物/作品继承自全部成员（并集），普通作品原样返回。
+  const o = Object.assign({}, store.withBundleTags(c));
   delete o.pages;
+  // 历史数据里 description 常被抓成「上傳者：xxx」一行，展示层一律剥掉，不再显示。
+  if (typeof o.description === 'string') {
+    o.description = o.description.split('\n').map(x => x.replace(/\s+/g, ' ').trim())
+      .filter(x => x && !/^\s*(上傳者|上传者|uploader)\s*[:：]?/i.test(x)).join('\n');
+  }
   o.lost = !!c.lost;
   // 一律走 /thumb：有缓存直接读 220px jpg，没有则按需实时生成（首次一张，之后永久缓存）。
   // 避免列表同屏近百张时直接解码原始大图。
   o.coverUrl = (!c.lost && c.cover) ? '/thumb?id=' + encodeURIComponent(c.id) : '';
   if (withPages) o.pageUrls = c.lost ? [] : (collectPages(c.path).pages || []).map(fileUrl);
+  // 合集：把成员封面一起回给前端做堆叠效果（第一话在最前，后面逐张露出边缘）。
+  // 只在成员有效时取前 5 张，避免 20 部合集每次列表都生成几十个缩略图 URL。
+  if (c.isBundle && Array.isArray(c.bundleIds)) {
+    o.bundleCovers = c.bundleIds.slice(0, 5).map(id => {
+      const m = store.comic(id);
+      return m && !m.lost && m.cover ? '/thumb?id=' + encodeURIComponent(id) : '';
+    }).filter(Boolean);
+    o.bundleCount = c.bundleIds.length;
+  }
   return o;
+}
+
+/* ---------------- 合集（用户手动把多部作品整合成一部） ----------------
+ * 合集是一条 isBundle=true 的虚拟作品记录，成员作品原样保留、只在列表里隐藏
+ * （inBundleId 指向合集 id）。不移动、不复制、不删任何磁盘文件；解散即恢复。 */
+function visibleComics() {
+  // 合集成员不再单独出现在书库/首页/统计里；合集本身仍然是一「部」作品。
+  return store.comics.filter(c => !c.inBundleId);
+}
+function bundleMembers(bundle) {
+  if (!bundle || !bundle.isBundle || !Array.isArray(bundle.bundleIds)) return [];
+  return bundle.bundleIds.map(id => store.comic(id)).filter(Boolean);
+}
+/** 把成员标签并集写进合集记录做快照。展示/搜索/筛选仍以 store.withBundleTags 的实时派生为准。 */
+function snapshotBundleMeta(bundle) {
+  const u = store.withBundleTags(bundle);
+  for (const k of ['tags', 'authors', 'characters', 'works']) bundle[k] = u[k];
+}
+function validateBundleIds(ids, exceptId = '') {
+  const clean = (Array.isArray(ids) ? ids : []).map(String);
+  if (clean.length < 2) throw new Error('合集至少需要 2 部作品');
+  if (clean.length > 100) throw new Error('一个合集最多 100 部作品');
+  if (new Set(clean).size !== clean.length) throw new Error('同一部作品不能重复加入合集');
+  for (const id of clean) {
+    const c = store.comic(id);
+    if (!c) throw new Error('作品不存在：' + id);
+    if (c.lost) throw new Error('失联作品不能加入合集：' + c.title);
+    if (c.inDuplicates) throw new Error('检视库里的重复作品不能加入合集：' + c.title);
+    if (c.isBundle) throw new Error('合集不能再套合集');
+    if (c.inBundleId && c.inBundleId !== exceptId) throw new Error('「' + c.title + '」已在其他合集里，请先解散原合集');
+  }
+  return clean;
+}
+function createBundle(body) {
+  const ids = validateBundleIds(body.ids);
+  const first = store.comic(ids[0]);
+  const title = String(body.title || '').trim() || (first.title || '未命名合集') + '（合集）';
+  if (title.length > 120) throw new Error('合集名称不能超过 120 个字符');
+  const bundle = {
+    id: idFrom('bundle:' + nowISO() + ':' + Math.random()),
+    title, isBundle: true, bundleIds: ids,
+    // 封面沿用第一话的缓存键：/thumb?id=<合集id> 由前端堆叠渲染，这里不单独存图。
+    cover: first.cover || '', pageCount: ids.reduce((n, id) => n + (store.comic(id)?.pageCount || 0), 0),
+    addedAt: nowISO(), metaSource: 'bundle', favorite: false, tags: [], authors: [], characters: [], works: []
+  };
+  store.data.comics.push(bundle);
+  for (const id of ids) store.comic(id).inBundleId = bundle.id;
+  snapshotBundleMeta(bundle); // 标签/作者/登场人物/作品 = 成员并集
+  store.save();
+  return bundle;
+}
+function editBundle(bundle, body) {
+  const ids = validateBundleIds(body.ids, bundle.id);
+  const title = String(body.title || '').trim();
+  if (!title) throw new Error('合集名称不能为空');
+  if (title.length > 120) throw new Error('合集名称不能超过 120 个字符');
+  const oldIds = [...(bundle.bundleIds || [])];
+  for (const id of oldIds) { const m = store.comic(id); if (m && m.inBundleId === bundle.id) delete m.inBundleId; }
+  bundle.bundleIds = ids;
+  bundle.title = title;
+  const first = store.comic(ids[0]);
+  bundle.cover = first?.cover || '';
+  bundle.pageCount = ids.reduce((n, id) => n + (store.comic(id)?.pageCount || 0), 0);
+  for (const id of ids) store.comic(id).inBundleId = bundle.id;
+  snapshotBundleMeta(bundle); // 成员变动后同步标签并集
+  store.save();
+  return bundle;
+}
+function dissolveBundle(bundle) {
+  const ids = [...(bundle.bundleIds || [])];
+  for (const id of ids) { const m = store.comic(id); if (m && m.inBundleId === bundle.id) delete m.inBundleId; }
+  store.removeComic(bundle.id);
+  // removeComic 会 save 一次，这里成员标记在其之前已改好，落盘即生效。
+  return ids.length;
 }
 
 function fileUrl(abs) {
@@ -294,7 +680,7 @@ function editComicInfo(c, body) {
   // 空数组一律不传，避免把用户已有的标签/作者清掉（replaceLists 会整体替换）。
   if (body.meta && typeof body.meta === 'object') {
     const meta = { description: String(body.meta.description || ''), uploader: String(body.meta.uploader || '') };
-    for (const k of ['tags', 'authors', 'characters']) {
+    for (const k of ['tags', 'authors', 'characters', 'works']) {
       if (Array.isArray(body.meta[k]) && body.meta[k].length) meta[k] = body.meta[k].map(String);
     }
     applyMetadata(c, meta, 'online', { replaceLists: true });
@@ -323,7 +709,7 @@ function editComicInfo(c, body) {
 function matchQuery(c, q) {
   if (!q) return true;
   const hay = [c.title, c.folderName, c.code, c.description, c.uploader,
-    ...(c.tags || []), ...(c.authors || []), ...(c.characters || [])].join(' ').toLowerCase();
+    ...(c.tags || []), ...(c.authors || []), ...(c.characters || []), ...(c.works || [])].join(' ').toLowerCase();
   return q.toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
 }
 
@@ -344,9 +730,11 @@ function sortComics(list, sort) {
  *  分页参数不进 key：这里返回的是全量有序结果，切片在调用处做。 */
 let queryCache = { rev: -1, key: '', list: null };
 function queryKey(params) {
-  return ['q', 'tag', 'author', 'favorite', 'collection', 'folder', 'tagMode', 'sort']
+  return ['q', 'tag', 'tagField', 'author', 'favorite', 'collection', 'folder', 'tagMode', 'sort']
     .map(k => k + '=' + (params.get(k) || '')).join('&');
 }
+/** tagField 白名单：只允许按作品自身的元数据字段过滤，避免任意字段被拼进来。 */
+const TAG_FIELD_KEYS = { tags: 'tags', characters: 'characters', works: 'works', authors: 'authors', shelfTags: 'shelfTags' };
 function queryComics(params) {
   const sort = params.get('sort') || 'added';
   const key = queryKey(params);
@@ -354,7 +742,10 @@ function queryComics(params) {
     return queryCache.list;
   }
   // 失联作品默认隐藏（文件夹已从磁盘消失，等待恢复或清理）；回收站/书签视图各自单独取，不受影响。
-  let list = store.comics.filter(c => !c.lost);
+  // 合集成员也隐藏：整合成一部后书库只显示合集，成员本身仍可经合集详情访问。
+  let list = visibleComics().filter(c => !c.lost)
+    // 合集的标签来自成员并集：搜索与标签筛选都要能看到这些继承来的标签。
+    .map(c => store.withBundleTags(c));
   const q = params.get('q') || '';
   const tag = params.get('tag') || '';
   const author = params.get('author') || '';
@@ -362,13 +753,16 @@ function queryComics(params) {
   const collection = params.get('collection') || '';
   const folder = params.get('folder') || '';
   const tagMode = params.get('tagMode') || 'comic';
+  const tagField = params.get('tagField') || '';
   if (q) list = list.filter(c => matchQuery(c, q));
   if (collection) list = list.filter(c => c.favorite && (c.collectionId || 'default') === collection);
   if (folder) list = list.filter(c => inFolder(c, folder));
   if (tag) {
-    list = list.filter(c => tagMode === 'shelf'
-      ? (c.shelfTags || []).some(t => t.toLowerCase() === tag.toLowerCase())
-      : (c.tags || []).some(t => t.toLowerCase() === tag.toLowerCase()));
+    // 默认按分类标签；tagField 指定时查对应字段（登场人物 / 作品 / 作者 / 书架标签）。
+    // tagMode=shelf 是旧入口，保持兼容。
+    const fieldKey = TAG_FIELD_KEYS[tagField] || (tagMode === 'shelf' ? 'shelfTags' : 'tags');
+    const needle = tag.toLowerCase();
+    list = list.filter(c => (c[fieldKey] || []).some(t => String(t).toLowerCase() === needle));
   }
   if (author) list = list.filter(c => (c.authors || []).some(a => a.toLowerCase() === author.toLowerCase()));
   if (fav === 'true' || fav === '1') list = list.filter(c => c.favorite);
@@ -467,7 +861,7 @@ async function handle(req, res, u) {
   }
 
   if (p === '/api/home' && method === 'GET') {
-    const all = store.comics.filter(c => !c.lost);
+    const all = visibleComics().filter(c => !c.lost);
     const take = Math.max(2, Math.min(12, Number(store.settings.perRow) || 8));
     return sendJson(res, 200, {
       // 高分榜只认「已发表书评」的评分：只点星星没发表书评、或书评被删掉，都不该继续留在榜上。
@@ -483,7 +877,7 @@ async function handle(req, res, u) {
   }
 
   if (p === '/api/profile' && method === 'GET') {
-    const all = store.comics.filter(c => !c.lost);
+    const all = visibleComics().filter(c => !c.lost);
     const reviews = [];
     // 书评是用户数据，失联作品的也保留展示；但数字统计一律按可见作品计算。
     for (const c of store.comics) for (const r of c.reviews || []) reviews.push({ ...r, comic: publicComic(c) });
@@ -499,6 +893,49 @@ async function handle(req, res, u) {
         avgRating: (() => { const r = all.filter(c => c.rating > 0 && (c.reviews || []).length); return r.length ? +(r.reduce((s, c) => s + c.rating, 0) / r.length).toFixed(1) : 0; })()
       }
     });
+  }
+
+  /* ---------- 合集：创建 / 编辑 / 解散 / 成员 / 候选 ---------- */
+  if (p === '/api/bundles' && method === 'POST') {
+    try {
+      const b = createBundle(body);
+      return sendJson(res, 200, { bundle: publicComic(b, true), message: `已把 ${b.bundleIds.length} 部作品整合成合集` });
+    } catch (e) { return sendJson(res, 400, { error: e.message }); }
+  }
+  if (p === '/api/bundles/edit' && method === 'POST') {
+    const b = store.comic(String(body.id || ''));
+    if (!b || !b.isBundle) return sendJson(res, 404, { error: '合集不存在' });
+    try {
+      const edited = editBundle(b, body);
+      return sendJson(res, 200, { bundle: publicComic(edited, true), message: '合集已更新' });
+    } catch (e) { return sendJson(res, 400, { error: e.message }); }
+  }
+  if (p === '/api/bundles/dissolve' && method === 'POST') {
+    const b = store.comic(String(body.id || ''));
+    if (!b || !b.isBundle) return sendJson(res, 404, { error: '合集不存在' });
+    const n = dissolveBundle(b);
+    return sendJson(res, 200, { removed: n, title: b.title, message: `已解散合集，${n} 部作品已回到书库` });
+  }
+  const bundleMembersRoute = p.match(/^\/api\/bundles\/([^/]+)\/members$/);
+  if (bundleMembersRoute && method === 'GET') {
+    const b = store.comic(decodeURIComponent(bundleMembersRoute[1]));
+    if (!b || !b.isBundle) return sendJson(res, 404, { error: '合集不存在' });
+    return sendJson(res, 200, {
+      total: (b.bundleIds || []).length,
+      items: bundleMembers(b).map((m, i) => ({ ...publicComic(m), order: i + 1 }))
+    });
+  }
+  if (p === '/api/bundles/candidates' && method === 'GET') {
+    // 制作/编辑合集时的候选：排除失联、合集本身、已在其他合集的作品、以及当前作品本体（self）；支持标题/禁漫号搜索。
+    const q = (u.searchParams.get('q') || '').trim().toLowerCase();
+    const exceptId = u.searchParams.get('except') || '';
+    const selfId = u.searchParams.get('self') || '';
+    const limit = Math.max(1, Math.min(200, Number(u.searchParams.get('limit')) || 80));
+    // 检视库里的重复件也不该进合集：它同时带 inDuplicates，加入后会既在检视库又在合集，状态错乱。
+    let list = store.comics.filter(c => !c.lost && !c.inDuplicates && !c.isBundle && c.id !== selfId && (!c.inBundleId || c.inBundleId === exceptId));
+    if (q) list = list.filter(c => matchQuery(c, q));
+    list = sortComics(list, 'added').slice(0, limit);
+    return sendJson(res, 200, { total: list.length, items: list.map(c => publicComic(c)) });
   }
 
   if (p === '/api/comics/move' && method === 'POST') {
@@ -519,7 +956,12 @@ async function handle(req, res, u) {
   if (rec && method === 'GET') {
     const c = store.comic(decodeURIComponent(rec[1]));
     if (!c) return sendJson(res, 404, { error: '作品不存在' });
-    const matches = recommend(c, store.comics);
+    // 只跟可见作品互相推荐：合集与成员都不该出现在推荐池里，避免点推荐串到合集成员。
+    // 池子里的合集也要套上继承来的标签，合集之间才能互相算相似。
+    const pool = visibleComics().map(x => store.withBundleTags(x));
+    // 合集自身的标签就是各分册标签的并集（withBundleTags 已派生好），直接拿来算相似。
+    const ownTags = c.isBundle ? store.withBundleTags(c).tags : undefined;
+    const matches = recommend(c, pool, ownTags);
     const limit = Math.max(1, Math.min(200, Number(u.searchParams.get('limit')) || 100));
     return sendJson(res, 200, {
       total: matches.length,
@@ -534,7 +976,16 @@ async function handle(req, res, u) {
   if (detail && method === 'GET') {
     const c = store.comic(decodeURIComponent(detail[1]));
     if (!c) return sendJson(res, 404, { error: '作品不存在' });
-    return sendJson(res, 200, publicComic(c, true));
+    const out = publicComic(c, true);
+    // 成员详情里回传所属合集，便于显示「返回合集」；合集详情回传分册清单。
+    if (c.inBundleId) {
+      const b = store.comic(c.inBundleId);
+      if (b) out.bundleInfo = { id: b.id, title: b.title, order: (b.bundleIds || []).indexOf(c.id) + 1, total: (b.bundleIds || []).length };
+    }
+    if (c.isBundle) out.bundleItems = bundleMembers(c).map((m, i) => ({
+      ...publicComic(m), order: i + 1, pages: m.pageCount || 0
+    }));
+    return sendJson(res, 200, out);
   }
 
   if (detail && method === 'DELETE') {
@@ -646,8 +1097,24 @@ async function handle(req, res, u) {
     } else if (what === 'like') {
       c.liked = body.value === undefined ? !c.liked : !!body.value;
     } else if (what === 'meta') {
+      // 用户手工删除的标签/作者/人物/作品要记住：之后自动抓取不再把这些值写回来。
+      // 登记的是「删掉的差集」，用户重新手工加回的项会从排除清单里移除。
+      if (Array.isArray(body.excludedMeta) || body.excludedMeta === null) c.excludedMeta = {};
+      for (const k of ['tags', 'authors', 'characters', 'works']) {
+        if (!Array.isArray(body[k])) continue;
+        const next = uniq(body[k].map(String));
+        const before = c[k] || [];
+        if (body.excludedMeta !== null) {
+          const ex = new Set([...(c.excludedMeta?.[k] || []), ...before.filter(x => !next.includes(x))]);
+          // 手工加回来的项解除排除，否则下次抓取仍会被挡住。
+          for (const x of next) ex.delete(x);
+          if (ex.size) { c.excludedMeta = c.excludedMeta || {}; c.excludedMeta[k] = [...ex]; }
+          else if (c.excludedMeta) delete c.excludedMeta[k];
+        }
+        c[k] = next;
+      }
       for (const k of ['title', 'code', 'description', 'uploader']) if (k in body) c[k] = String(body[k] || '');
-      for (const k of ['tags', 'authors', 'characters']) if (Array.isArray(body[k])) c[k] = uniq(body[k].map(String));
+      if (c.excludedMeta && !Object.keys(c.excludedMeta).length) delete c.excludedMeta;
       c.metaSource = 'manual'; c.metaUpdatedAt = nowISO();
     } else if (what === 'refresh') {
       const { pages, chapters } = collectPages(c.path);
@@ -712,21 +1179,36 @@ async function handle(req, res, u) {
       if (!prev) seen.push({ id: e.id, title: e.title, code: e.code, folderName: e.folderName });
       return previewEntry(e, prev ? { ...prev, inBatch: true } : null);
     });
+    const archiveList = archive.listArchives(root).map(a => ({ name: a.name, code: a.code, size: a.size }));
     return sendJson(res, 200, {
-      root, errors, entries: items,
+      root, errors, entries: items, archives: archiveList,
+      archiveCount: archiveList.length,
       conflictCount: items.filter(x => x.conflict).length
     });
   }
 
   if (p === '/api/library/add' && method === 'POST') {
     const root = normalizePath(body.path);
-    const { entries, errors } = scanRoot(root);
-    if (errors.length) return sendJson(res, 400, { error: errors.join('; ') });
     const skipDuplicates = body.skipDuplicates !== false;
+    const settings = { ...store.settings, onlineMetadata: !!body.onlineMetadata || store.settings.onlineMetadata };
+
+    // 新增步骤：书库里若有禁漫号压缩包，先解压 → 抓取 → 按作品名重命名 → 入库。
+    // 该流程全自动，不弹确认（用户已确认）；抓不到的先解压并归入失败库。
+    let archives = [];
+    if (body.extractArchives !== false) {
+      const list = archive.listArchives(root);
+      for (const a of list) archives.push(await importArchive(a, root, settings, skipDuplicates));
+    }
+
+    // 压缩包解压后文件夹已落盘，重新扫描一次即可把它们当作普通作品处理；
+    // importArchive 里已入库并打了 archiveImported 标记，这里只补尚未收录的其他文件夹。
+    const { entries, errors } = scanRoot(root);
+    if (errors.length && !entries.length) return sendJson(res, 400, { error: errors.join('; ') });
     const added = [], skipped = [];
     const addedEntries = [];
-    const settings = { ...store.settings, onlineMetadata: !!body.onlineMetadata || store.settings.onlineMetadata };
     for (const e of entries) {
+      // 已由压缩包流程入库的文件夹：绝不重复抓取，否则会把抓好的作品名/标签冲掉。
+      if (store.comics.some(c => c.archiveImported && c.path === e.path)) continue;
       const batchHit = addedEntries.find(x => sameWork(e, x));
       const batchConflict = batchHit ? { id: '', title: batchHit.title, folderName: batchHit.folderName } : null;
       // 从回收站还原的文件夹：恢复原来的失联记录，保留评分/书评等数据
@@ -762,7 +1244,13 @@ async function handle(req, res, u) {
     }
     store.addFolder(root);
     queueThumbs(store.comics.filter(c => !c.lost && c.cover && (c.folderRoot || '').toLowerCase() === root.toLowerCase()), true);
-    return sendJson(res, 200, { added: added.length, skipped: skipped.length, entries: added, conflicts: skipped, root });
+    const arc = { total: archives.length, ok: archives.filter(a => a.status === 'ok').length,
+      failed: archives.filter(a => a.status === 'failed').length,
+      error: archives.filter(a => a.status === 'error').length,
+      duplicate: archives.filter(a => a.status === 'duplicate').length,
+      nocode: archives.filter(a => a.status === 'nocode').length, items: archives };
+    return sendJson(res, 200, { added: added.length + arc.ok + arc.failed, skipped: skipped.length + arc.duplicate,
+      entries: added, conflicts: skipped, root, archives: arc });
   }
 
   /** 刷新书库：重新扫描已添加的根目录，发现新作品并同步已有作品的磁盘派生信息。 */
@@ -937,7 +1425,7 @@ async function handle(req, res, u) {
     });
     return sendJson(res, 200, {
       title: remote.title, code: remote.code || code,
-      tags: remote.tags || [], authors: remote.authors || [], characters: remote.characters || [],
+      tags: remote.tags || [], authors: remote.authors || [], characters: remote.characters || [], works: remote.works || [],
       description: remote.description || '', uploader: remote.uploader || '', publishDate: remote.publishDate || ''
     });
   }
@@ -1086,6 +1574,22 @@ async function handle(req, res, u) {
     } catch (e) { return sendJson(res, 400, { error: '打开文件夹失败：' + (e.message || '') }); }
   }
 
+  /** 详情页：在系统文件管理器中定位某部作品的本地文件夹。 */
+  if (p === '/api/comics/reveal' && method === 'POST') {
+    const c = store.comic(String(body.id || ''));
+    if (!c) return sendJson(res, 404, { error: '作品不存在' });
+    if (c.lost || !c.path) return sendJson(res, 400, { error: '该作品本地文件夹已失联' });
+    const target = normalizePath(c.path);
+    if (isAppDir(target)) return sendJson(res, 400, { error: '不能打开软件程序目录' });
+    if (!fs.existsSync(target)) return sendJson(res, 404, { error: '本地文件夹不存在' });
+    try {
+      const el = require('electron');
+      if (!el.shell) return sendJson(res, 400, { error: '仅桌面客户端可打开文件夹' });
+      await el.shell.showItemInFolder(target);
+      return sendJson(res, 200, { ok: true, path: target });
+    } catch (e) { return sendJson(res, 400, { error: '打开文件夹失败：' + (e.message || '') }); }
+  }
+
   /** 右键菜单：把书库文件夹整体移动到其他位置，并同步所有作品路径。 */
   if (p === '/api/library/move' && method === 'POST') {
     const src = normalizePath(body.path);
@@ -1169,6 +1673,27 @@ async function handle(req, res, u) {
     return sendJson(res, 200, { shelfTags: store.shelfTags });
   }
 
+  // 网络代理：查看/应用设置。应用后立刻对 Chromium 网络栈生效，无需重启。
+  if (p === '/api/proxy/status' && method === 'GET') {
+    return sendJson(res, 200, { proxy: store.settings.proxy || '', system: await detectProxyAuto() });
+  }
+  if (p === '/api/proxy/apply' && method === 'POST') {
+    const value = 'proxy' in body ? String(body.proxy || '').trim() : (store.settings.proxy || '');
+    if (value && value !== 'off' && value !== 'auto' && value !== 'system') {
+      const n = normalizeProxy(value);
+      if (!/^https?:\/\/[^/:]+:\d+$/.test(n)) return sendJson(res, 400, { error: '代理地址格式应为 http://127.0.0.1:10810' });
+    }
+    const applied = await applyProxy(value).catch(e => { throw new Error('应用代理失败：' + e.message); });
+    store.settings.proxy = value;
+    store.save();
+    return sendJson(res, 200, { proxy: value, applied, system: detectSystemProxy() });
+  }
+  if (p === '/api/proxy/test' && method === 'POST') {
+    const url = String(body.url || 'https://www.baidu.com');
+    const r = await probeProxy(url, Number(body.timeout) || 12000);
+    return sendJson(res, 200, r);
+  }
+
   if (p === '/api/settings' && method === 'POST') {
     if ('defaultHabitId' in body && !HABIT_IDS.has(String(body.defaultHabitId))) return sendJson(res, 400, { error: '未知的阅读习惯' });
     if ('autoReadInterval' in body) {
@@ -1176,10 +1701,12 @@ async function handle(req, res, u) {
       if (!Number.isFinite(n) || n < 1 || n > 60) return sendJson(res, 400, { error: '翻页间隔需为 1–60 秒' });
       body.autoReadInterval = Math.round(n);
     }
-    if ('autoReadHotkey' in body) {
-      const h = String(body.autoReadHotkey ?? '');
+    // 通用快捷键面板：所有 hotkey* 字段统一按 e.code 组合校验，避免写入非法/危险值。
+    for (const k of Object.keys(body)) {
+      if (k !== 'autoReadHotkey' && !/^hotkey[A-Za-z0-9]+$/.test(k)) continue;
+      const h = String(body[k] ?? '');
       if (h.length > 64 || !/^[A-Za-z0-9+]*$/.test(h)) return sendJson(res, 400, { error: '快捷键格式无效' });
-      body.autoReadHotkey = h;
+      body[k] = h;
     }
     Object.assign(store.settings, body);
     store.save();
@@ -1197,20 +1724,29 @@ async function handle(req, res, u) {
 
   if (p === '/api/metadata/batch-fetch' && method === 'POST') {
     if (batchFetch.running) return sendJson(res, 409, { error: '批量抓取正在进行中' });
+    // scope=failed：只抓失败库里的作品（含软件错误误标的），先清标记再抓这一批，不掺入全库待抓取件。
+    if (body.scope === 'failed') return sendJson(res, 200, startFailedRetry(body.ids));
     const targets = batchPending();
-    if (!targets.length) return sendJson(res, 200, { started: false, total: 0, message: '没有需要抓取的作品（已抓取过的自动跳过）' });
-    Object.assign(batchFetch, { running: true, total: targets.length, done: 0, updated: 0, failed: 0, markedFailed: 0, errors: [], startedAt: nowISO(), aborted: '', canceled: false, cancelRequested: false });
-    runBatchFetch(targets).catch(e => {
-      batchFetch.running = false;
-      batchFetch.errors.push({ error: e.message || '批量抓取异常' });
-    });
-    return sendJson(res, 200, { started: true, total: targets.length });
+    if (!targets.length) return sendJson(res, 200, { started: false, total: 0, scope: 'pending', message: '没有需要抓取的作品（已抓取过的自动跳过）' });
+    return sendJson(res, 200, startBatch(targets));
+  }
+
+  // 失败栏一键重抓：只抓失败库里的作品，先清掉 inFailed 标记再重抓这一批。
+  // 换好站点地址后点它即可，不必先手动「全部移出失败栏」再回设置页。
+  if (p === '/api/failed/retry' && method === 'POST') {
+    if (batchFetch.running) return sendJson(res, 409, { error: '批量抓取正在进行中，请稍候' });
+    return sendJson(res, 200, startFailedRetry(body.ids));
   }
 
   if (p === '/api/metadata/batch-cancel' && method === 'POST') {
     if (!batchFetch.running) return sendJson(res, 200, { canceled: false, message: '当前没有正在进行的批量抓取' });
     batchFetch.cancelRequested = true;
     return sendJson(res, 200, { canceled: true, message: '已请求取消，当前这一部抓完后即停止' });
+  }
+
+  // 剪贴板导入：浏览器复制页面 → 软件自动认出作品并写回，不经过网络，不受 Cloudflare 影响。
+  if (p === '/api/metadata/clipboard' && method === 'POST') {
+    return sendJson(res, 200, importFromClipboard(body));
   }
 
   if (p === '/api/metadata/import' && method === 'POST') {
