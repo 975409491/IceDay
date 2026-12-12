@@ -1,4 +1,4 @@
-/* ChasteStorage v0.28 — 原生前端 */
+/* ChasteStorage v0.29 — 原生前端 */
 'use strict';
 
 const $ = s => document.querySelector(s);
@@ -146,31 +146,29 @@ function applyPerRow() {
   const n = Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8));
   document.documentElement.style.setProperty('--cols', n);
 }
-/* ---------------- 收藏夹分页 ---------------- */
-/** 只有「收藏夹」与其中的具体收藏夹分页。 */
-function pagedView() { return state.view === 'favorites' || state.view === 'collection'; }
+/* ---------------- 列表分页 ---------------- */
+/** 所有列表视图都有页数功能：网格走后端分页，书签 / 回收站前端按同容量切片。 */
+const PAGED_VIEWS = ['library', 'favorites', 'collection', 'folder', 'tag', 'search', 'bookmarks', 'recycle'];
+function pagedView() { return PAGED_VIEWS.includes(state.view); }
+/** 前端切片视图的页数计算与页码钳制。 */
+function setListPage(total) {
+  state.pages = Math.max(1, Math.ceil(total / pageCapacity()));
+  state.page = Math.max(1, Math.min(state.page || 1, state.pages));
+}
 function pageCols() { return Math.max(2, Math.min(12, Number(state.boot?.settings?.perRow) || 8)); }
 /** 行数取使「列数 × 行数」不超过且最接近 100 的值，保证每页都是整行。 */
 function pageRows(cols = pageCols()) { return Math.max(1, Math.floor(100 / cols)); }
 function pageCapacity() { const cols = pageCols(); return cols * pageRows(cols); }
-function pagerNumbers(p, n) {
-  if (n <= 9) return Array.from({ length: n }, (_, i) => i + 1);
-  const arr = [...new Set([1, 2, n - 1, n, p - 1, p, p + 1])].filter(x => x >= 1 && x <= n).sort((a, b) => a - b);
-  const out = []; let last = 0;
-  for (const x of arr) { if (x - last > 1) out.push('…'); out.push(x); last = x; }
-  return out;
-}
+/** 分页栏固定格式并居中：上一页 → 第 x / y 页 → 跳转 → 下一页。 */
 function pager() {
   if (!pagedView()) return '';
-  const p = state.page, n = Math.max(1, state.pages || 1), cols = pageCols(), cap = pageCapacity();
-  const btn = (v, label, cls = '', disabled = false) =>
-    `<button class="page-btn ${cls}" data-gotopage="${v}" ${disabled ? 'disabled' : ''}>${label}</button>`;
-  return `<div class="pager">${btn(p - 1, '‹ 上一页', 'arrow', p <= 1)}` +
-    pagerNumbers(p, n).map(x => x === '…' ? '<span class="page-ellipsis">…</span>' : btn(x, x, x === p ? 'active' : '')).join('') +
-    `${btn(p + 1, '下一页 ›', 'arrow', p >= n)}` +
-    `<span class="pager-jump">第 <input id="pageJump" class="page-jump" type="number" min="1" max="${n}" value="${p}" aria-label="页码，输入后回车或点击跳转"> / ${n} 页` +
-    `<button class="page-btn jump" id="pageJumpBtn">跳转</button></span>` +
-    `<span class="pager-info">每页最多 ${cap} 本（${cols} 列 × ${pageRows(cols)} 行）</span></div>`;
+  const p = state.page, n = Math.max(1, state.pages || 1);
+  const btn = (v, label, disabled = false) =>
+    `<button class="page-btn arrow" data-gotopage="${v}" ${disabled ? 'disabled' : ''}>${label}</button>`;
+  return `<div class="pager">${btn(p - 1, '‹ 上一页', p <= 1)}` +
+    `<span class="pager-jump">第 <input id="pageJump" class="page-jump" type="number" min="1" max="${n}" value="${p}" aria-label="页码，输入后回车或点击跳转"> / ${n} 页</span>` +
+    `<button class="page-btn jump" id="pageJumpBtn">跳转</button>` +
+    `${btn(p + 1, '下一页 ›', p >= n)}</div>`;
 }
 /** 输入页码跳转：空值/非数字保持当前页，超界自动钳制到合法页。 */
 function jumpToPage(raw) {
@@ -211,8 +209,8 @@ async function render() {
   if (['recycle', 'bookmarks', 'detail'].includes(v) && state.selectMode) { state.selectMode = false; state.selected.clear(); }
   try {
     if (v === 'home') { await loadHome(); if (!fresh()) return; content.innerHTML = viewHome(); }
-    else if (v === 'recycle') { state.recycle = await api('/api/recycle'); if (!fresh()) return; content.innerHTML = viewRecycle(); }
-    else if (v === 'bookmarks') { state.bookmarks = await api('/api/bookmarks'); if (!fresh()) return; content.innerHTML = viewBookmarks(); }
+    else if (v === 'recycle') { state.recycle = await api('/api/recycle'); if (!fresh()) return; setListPage(state.recycle?.items?.length || 0); content.innerHTML = viewRecycle(); }
+    else if (v === 'bookmarks') { state.bookmarks = await api('/api/bookmarks'); if (!fresh()) return; setListPage(state.bookmarks?.items?.length || 0); content.innerHTML = viewBookmarks(); }
     else if (v === 'detail') {
       if (state.recommendFor !== state.comicId) { state.showAllRecommend = false; state.recommendFor = state.comicId; }
       const url = '/api/comics/' + encodeURIComponent(state.comicId);
@@ -235,7 +233,7 @@ async function render() {
       if (v === 'collection') params.set('collection', state.collectionId);
       if (v === 'folder') params.set('folder', state.folderPath);
       if (v === 'tag') { params.set('tag', state.tag); params.set('tagMode', 'comic'); }
-      if (pagedView()) { params.set('page', state.page); params.set('limit', pageCapacity()); }
+      if (pagedView()) { params.set('page', state.page); params.set('limit', pageCapacity()); params.set('cols', pageCols()); }
       const r = await api('/api/comics?' + params);
       if (!fresh()) return;
       state.comics = r.items; state.total = r.total;
@@ -296,6 +294,7 @@ function viewGrid() {
   const sub = [];
   if (state.q) sub.push('关键词「' + state.q + '」');
   sub.push(state.total + ' 部作品');
+  if (pagedView()) sub.push(`每页最多 ${pageCapacity()} 本（${pageCols()} 列 × ${pageRows()} 行）`);
   const body = state.comics.length
     ? `${gridOpen()}${state.comics.map(card).join('')}</div>`
     : `<div class="empty"><span class="big">◫</span>没有找到作品<br>${state.view === 'library' ? '试试添加书库，或换个搜索词' : '换个条件试试'}</div>`;
@@ -304,8 +303,9 @@ function viewGrid() {
   return `<div class="page-head"><h1>${esc(titles[state.view] || '')}</h1><span class="sub">${esc(sub.join(' · '))}</span></div>${tip}${body}${pager()}`;
 }
 function viewRecycle() {
-  const r = state.recycle;
-  const rows = r.items.map(it => {
+  const r = state.recycle, cap = pageCapacity();
+  const items = r.items.slice((state.page - 1) * cap, state.page * cap);
+  const rows = items.map(it => {
     const meta = [
       it.code ? '禁漫号 ' + it.code : '',
       it.recycledAt ? '移入 ' + it.recycledAt.slice(0, 10) : '',
@@ -321,17 +321,18 @@ function viewRecycle() {
       <button class="btn small" data-restore="${esc(it.id)}" ${it.orphan ? 'disabled' : ''}>还原</button>
       <button class="btn small danger" data-purge="${esc(it.id)}">彻底删除</button></div>`;
   }).join('');
-  const body = r.items.length ? `<div class="recycle-list">${rows}</div>`
+  const body = items.length ? `<div class="recycle-list">${rows}</div>`
     : '<div class="empty"><span class="big">◫</span>回收站是空的<br>删除作品时，本地文件夹会移到这里</div>';
-  return `<div class="page-head"><h1>回收站</h1><span class="sub">${r.count} 个条目 · 文件夹位于 delete/</span></div>
+  return `<div class="page-head"><h1>回收站</h1><span class="sub">${r.count} 个条目 · 文件夹位于 delete/ · 每页最多 ${cap} 条</span></div>
     <div class="recycle-bar"><span>移入回收站的作品仍保留书名、评分与书评；「还原」放回原书库，「彻底删除」或「清空回收站」会真正删掉文件夹和记录，释放磁盘空间。</span>
       <span class="spacer"></span>
       <button class="btn small" id="restoreAll" ${r.items.some(x => !x.orphan) ? '' : 'disabled'}>全部还原</button>
-      <button class="btn small danger-solid" id="emptyRecycle" ${r.count ? '' : 'disabled'}>清空回收站</button></div>${body}`;
+      <button class="btn small danger-solid" id="emptyRecycle" ${r.count ? '' : 'disabled'}>清空回收站</button></div>${body}${pager()}`;
 }
 function viewBookmarks() {
-  const items = state.bookmarks?.items || [];
-  const comics = new Set(items.map(x => x.comicId)).size;
+  const all = state.bookmarks?.items || [], cap = pageCapacity();
+  const items = all.slice((state.page - 1) * cap, state.page * cap);
+  const comics = new Set(all.map(x => x.comicId)).size;
   const rows = items.map(b => {
     const c = b.comic;
     const thumb = c?.coverUrl ? `<img src="${c.coverUrl}" alt="">` : `<div class="bm-none">${c?.lost ? '关联漫画<br>已失联' : '无封面'}</div>`;
@@ -347,8 +348,8 @@ function viewBookmarks() {
   }).join('');
   const body = items.length ? `<div class="bookmark-list">${rows}</div>`
     : '<div class="empty"><span class="big">◫</span>还没有书签<br>阅读时点顶栏「书签」，可为当前页添加书签并写下原因</div>';
-  return `<div class="page-head"><h1>书签</h1><span class="sub">${items.length} 个书签 · ${comics} 部作品</span></div>
-    <div class="hint" style="margin:0 0 14px">点「阅读」会直接跳到对应页；书签只记录页码与原因，不会改动漫画文件。</div>${body}`;
+  return `<div class="page-head"><h1>书签</h1><span class="sub">${all.length} 个书签 · ${comics} 部作品 · 每页最多 ${cap} 条</span></div>
+    <div class="hint" style="margin:0 0 14px">点「阅读」会直接跳到对应页；书签只记录页码与原因，不会改动漫画文件。</div>${body}${pager()}`;
 }
 function openBookmark(id) {
   const b = (state.bookmarks?.items || []).find(x => x.id === id);
@@ -1044,7 +1045,7 @@ function viewSettings() {
   ${state.boot.folders.length ? state.boot.folders.map(f => `<div class="preview-row"><div class="pinfo"><div class="ptitle">${esc(f.path)}</div>
     <div class="pmeta">添加于 ${esc(f.addedAt.slice(0, 10))}</div></div><button class="btn small" data-rmfolder="${esc(f.path)}">移除</button></div>`).join('')
     : '<div class="hint">尚未添加书库</div>'}</div>
-  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.28 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
+  <div class="detail-sep"></div><div class="hint">ChasteStorage v0.29 · 数据保存在 data/library.json · 图片始终从本地磁盘读取</div>`;
 }
 function openSortMenu() {
   closeMenus();
