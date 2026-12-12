@@ -1,9 +1,10 @@
 'use strict';
 
 const { uniq, nowISO } = require('./util');
-const { pickTitleFromName } = require('./scanner');
+const { pickTitleFromName, repairTitle } = require('./scanner');
 
-// Electron 下优先走 Chromium 网络栈，能使用系统代理；普通 Node 模式回退到内置 fetch。
+// Electron 下用 Chromium 网络栈（自动带系统代理与会话 Cookie），普通 Node 回退内置 fetch。
+// 抓取只走这一条直连通道：不创建隐藏窗口、不启动浏览器调试接口、不改软件自身代理。
 let electronFetch = null;
 try {
   if (process.versions.electron) {
@@ -12,6 +13,18 @@ try {
   }
 } catch (_) { /* 非 Electron 环境 */ }
 const doFetch = electronFetch || global.fetch;
+
+/** 两次站点请求之间至少间隔 300ms；超时 6 秒、网络错误只重试一次，失败时能快速给出结论。 */
+const REQUEST_GAP_MS = 300;
+const REQUEST_TIMEOUT_MS = 6000;
+const MAX_ATTEMPTS = 2;
+let lastRequestAt = 0;
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+async function pace() {
+  const wait = REQUEST_GAP_MS - (Date.now() - lastRequestAt);
+  if (wait > 0) await sleep(wait);
+  lastRequestAt = Date.now();
+}
 
 /**
  * Metadata adapters are intentionally pluggable.
@@ -33,6 +46,12 @@ function stripTags(s) { return decodeEntities(String(s || '').replace(/<[^>]*>/g
 function stripTagsKeepLines(s) {
   return decodeEntities(String(s || '').replace(/<br\s*\/?\s*>/gi, '\n').replace(/<\/p\s*>/gi, '\n').replace(/<[^>]*>/g, ' '))
     .split('\n').map(x => x.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
+}
+/** 简介里常混入「上傳者：xxx」单独一行，用户不要这一项，写入前一律剥掉。 */
+function cleanDescription(s) {
+  return String(s || '').split('\n').map(x => x.replace(/\s+/g, ' ').trim())
+    .filter(x => x && !/^\s*(上傳者|上传者|uploader)\s*[:：]?/i.test(x))
+    .join('\n').trim();
 }
 
 /** 提取指定标签内第一处元素的内部 HTML，能正确匹配同名嵌套标签。 */
@@ -178,6 +197,14 @@ function softError(msg, status) {
   return err;
 }
 
+/** 站点级失败（403 / 超时 / 验证页）：整批应立即停，不该逐部判失败。 */
+function siteError(msg, status) {
+  const err = new Error(msg);
+  err.siteFailure = true;
+  err.status = status || 403;
+  return err;
+}
+
 /** 页面自己声明的专辑 id：canonical / og:url 是最可靠的「我到底是哪一部」声明。 */
 function albumIdOf(html) {
   const pats = [
@@ -188,6 +215,31 @@ function albumIdOf(html) {
   ];
   for (const re of pats) { const m = html.match(re); if (m) return m[1]; }
   return '';
+}
+
+/**
+ * 从「用户在浏览器里全选复制」的页面片段里猜禁漫号。
+ * 这类剪贴板 HTML 是渲染后的 DOM（head 里的 canonical/og:url 通常选不中），
+ * 但作品自己的编号会在封面链接、表单 action、脚本变量里反复出现，
+ * 而侧栏推荐位的其他编号往往只出现一两次 —— 所以按出现频次取最高者。
+ * 用于「复制页面 → 软件自动认出是哪部作品」，不用于在线抓取的串名校验。
+ */
+function guessAlbumId(html) {
+  const direct = albumIdOf(html);
+  if (direct) return direct;
+  if (!html || typeof html !== 'string') return '';
+  const counts = new Map();
+  const bump = (id, n) => counts.set(id, (counts.get(id) || 0) + n);
+  let m;
+  const linkRe = /\/album\/(\d{5,9})\b/g;
+  while ((m = linkRe.exec(html)) !== null) bump(m[1], 1);
+  // 页面自带的编号属性比链接更可信，加权。
+  const attrRe = /(?:data-(?:album-)?id|data-aid|album_id|albumid|data-book-id)\s*=\s*["'](\d{5,9})["']/gi;
+  while ((m = attrRe.exec(html)) !== null) bump(m[1], 3);
+  let best = '', bestN = 0;
+  for (const [id, n] of counts) if (n > bestN) { best = id; bestN = n; }
+  // 只有一个候选时即便出现一次也采信；多个候选则要求至少出现两次，避免推荐位串号。
+  return bestN >= 2 || counts.size === 1 ? best : '';
 }
 
 /**
@@ -211,28 +263,32 @@ function assertAlbumPage(html, wantId) {
   const identified = !!canonId && (!wantId || canonId === wantId);
   if (!marked && !identified) {
     throw softError(wantId
-      ? `站点上没有禁漫号 ${wantId} 的详情页（作品可能已下架或失联，或站点地址已变更），未填写作品名`
+      ? `站点上没有禁漫号 ${wantId} 的详情页（站点地址可能已更换、页面结构改版或需要登录，并非一定是作品下架），未填写作品名`
       : '这个页面不是作品详情页，未找到作品名');
   }
   return canonId;
 }
 
-/** 只解析禁漫天堂详情页的中性文本元数据，不读取图片。 */
-function parse18ComicHtml(html, code) {
-  const result = { title: '', tags: [], authors: [], characters: [], description: '', uploader: '', publishDate: '', code: code || '' };
+/** 只解析禁漫天堂详情页的中性文本元数据，不读取图片。
+ *  lenient=true：剪贴板可能只复制了页面片段（缺封面/结构标记），跳过页面身份校验，
+ *  由调用方凭 guessAlbumId + 库内同号比对来保证不串名。 */
+function parse18ComicHtml(html, code, options = {}) {
+  const result = { title: '', tags: [], authors: [], characters: [], works: [], description: '', uploader: '', publishDate: '', code: code || '' };
   if (!html || typeof html !== 'string') return result;
   const head = html.slice(0, 4000);
   if (/<title[^>]*>\s*(?:Just a moment|Attention Required|403 Forbidden)/i.test(head) || /cf-chl-/i.test(head)) {
-    throw new Error('网站触发了 Cloudflare 验证，请稍后重试，或使用「导入元数据」粘贴页面 HTML');
+    throw siteError('网站触发了安全验证，软件直连拿不到作品页；请在浏览器打开作品页后用剪贴板导入');
   }
   const wantId = (String(code || '').trim().match(/^(?:JM)?(\d{5,9})$/i) || [])[1] || '';
-  result.albumId = assertAlbumPage(html, wantId);
+  result.albumId = options.lenient ? albumIdOf(html) : assertAlbumPage(html, wantId);
   if (!result.code && result.albumId) result.code = result.albumId;
   result.title = pickTitle(html);
   // 标签 / 作者 / 人物同样只在「确实是这一部」的页面上才取，并且统一清洗。
   result.tags = cleanList(dataTypeTexts(html, ['tags', 'tag', 'genre', 'genres', 'category', 'categories']), 30, 40);
   result.authors = cleanList(dataTypeTexts(html, ['author', 'authors', 'artist', 'artists']), 40, 10);
   result.characters = cleanList(dataTypeTexts(html, ['actor', 'actors', 'character', 'characters']), 40, 10);
+  // 禁漫的「作品」是角色出处（data-type="works"），不是这部漫画自己的名字。
+  result.works = cleanList(dataTypeTexts(html, ['works', 'work']), 60, 20);
   // 标签里出现作品全名基本是把标题串进标签了，丢掉。
   if (result.title) {
     const flat = result.title.replace(/\s+/g, '');
@@ -241,7 +297,7 @@ function parse18ComicHtml(html, code) {
   const intro = elementInner(html, 'div', 'id=["\']intro-block["\']');
   const descAttr = 'class=["\'][^"\']*\\bp-t-5\\b[^"\']*["\']';
   const descHtml = elementInner(intro, 'div', descAttr) || elementInner(intro, 'p', descAttr) || elementInner(intro, 'section', descAttr);
-  result.description = stripTagsKeepLines(descHtml) || metaContent(html, 'description') || metaContent(html, 'og:description');
+  result.description = cleanDescription(stripTagsKeepLines(descHtml) || metaContent(html, 'description') || metaContent(html, 'og:description'));
   const dateRe = /<(?:span|div)\b[^>]*\bitemprop\s*=\s*["']datePublished["'][^>]*>/gi;
   let dm;
   while ((dm = dateRe.exec(html)) !== null) {
@@ -274,10 +330,10 @@ function linkTexts(html) {
 
 /** Parse a page HTML into neutral textual metadata. Never reads or stores images. */
 function parseMetadataHtml(html, code) {
-  const result = { title: '', tags: [], authors: [], characters: [], description: '', uploader: '' };
+  const result = { title: '', tags: [], authors: [], characters: [], works: [], description: '', uploader: '' };
   if (!html || typeof html !== 'string') return result;
   result.title = pickTitle(html, { metaFirst: true });
-  result.description = metaContent(html, 'description') || metaContent(html, 'og:description');
+  result.description = cleanDescription(metaContent(html, 'description') || metaContent(html, 'og:description'));
 
   const kw = metaContent(html, 'keywords');
   if (kw) result.tags = cleanList(kw.split(/[,，、\s]+/), 30, 40);
@@ -304,6 +360,7 @@ function parseMetadataHtml(html, code) {
   };
   result.authors = cleanList([...result.authors, ...labelled('作者'), ...labelled('作者名')], 40, 10);
   result.characters = cleanList(labelled('登場人物'), 40, 10);
+  result.works = cleanList([...dataTypeTexts(html, ['works', 'work']), ...labelled('作品'), ...labelled('原作')], 60, 20);
   if (result.title) {
     const flat = result.title.replace(/\s+/g, '');
     result.tags = result.tags.filter(x => x.replace(/\s+/g, '') !== flat);
@@ -325,6 +382,8 @@ function comicFromEntry(entry) {
     // 文件夹名里的括号常含作者、翻译组、版本等，不是作品标签；标签只来自详情页或手工编辑。
     tags: [],
     characters: [],
+    // 角色出处（禁漫 data-type="works"），与作品名 title 分开保存。
+    works: [],
     description: '',
     uploader: '',
     pageCount: entry.pageCount,
@@ -349,13 +408,27 @@ function applyMetadata(comic, meta, source, options = {}) {
   for (const key of ['title', 'description', 'uploader']) {
     // 站点名 / UI 文案永远不写进作品名（导航栏 Logo 就是 h1 的站点常踩这个坑）。
     if (key === 'title' && isSiteName(meta.title)) continue;
-    if (meta[key] && (options.overwriteText || !comic[key])) comic[key] = meta[key];
+    // 抓取页面的标题也可能带括号标签或禁漫号，写入前按文件夹名的命名规则再修一次。
+    let val = key === 'title' && meta.title && comic.folderName
+      ? repairTitle(meta.title, comic.folderName) : meta[key];
+    if (key === 'description') val = cleanDescription(val);
+    if (val && (options.overwriteText || !comic[key])) comic[key] = val;
   }
-  const lim = { tags: [30, 40], authors: [40, 10], characters: [40, 10] };
-  for (const key of ['tags', 'authors', 'characters']) {
+  const lim = { tags: [30, 40], authors: [40, 10], characters: [40, 10], works: [60, 20] };
+  // 用户手工删掉的标签/作者/人物/作品不再被自动抓取写回来（各抓取入口都走这里）。
+  const excluded = comic.excludedMeta || {};
+  for (const key of ['tags', 'authors', 'characters', 'works']) {
     if (!Array.isArray(meta[key])) continue;
     // 抓错页面时标签/作者会被别人的数据污染，写入前再洗一遍（来源可能是插件、手工传入）。
-    const clean = cleanList(meta[key], lim[key][0], lim[key][1]);
+    let clean = cleanList(meta[key], lim[key][0], lim[key][1]);
+    const banned = new Set((excluded[key] || []).map(String));
+    if (banned.size) clean = clean.filter(x => !banned.has(String(x)));
+    if (excluded[key] && excluded[key].length) {
+      // 即使本次抓到的全是用户删掉的项，也按空处理，不能靠「洗成空就跳过」把它们带回来。
+      const kept = cleanList([...(comic[key] || []), ...clean], lim[key][0], lim[key][1]).filter(x => !banned.has(String(x)));
+      comic[key] = kept;
+      continue;
+    }
     // 洗成空说明这次没取到有效值（页面缺少该区块），不要拿空列表把已有数据冲掉。
     if (!clean.length) continue;
     comic[key] = options.replaceLists ? clean : cleanList([...(comic[key] || []), ...clean], lim[key][0], lim[key][1]);
@@ -364,6 +437,8 @@ function applyMetadata(comic, meta, source, options = {}) {
   comic.metaUpdatedAt = nowISO();
   return comic;
 }
+
+/* ---------------- 在线抓取：单一稳定直连通道 ---------------- */
 
 /** 尽量贴近真实浏览器的请求头：不少站点对非浏览器请求直接回 403。 */
 const BROWSER_HEADERS = {
@@ -380,36 +455,56 @@ const BROWSER_HEADERS = {
   'Cache-Control': 'max-age=0'
 };
 
-/** 请求详情页 HTML；Electron 下自动使用系统代理，普通 Node 下使用内置 fetch。 */
-async function requestHtml(url, base, headers) {
-  if (typeof doFetch !== 'function') throw new Error('当前运行环境不支持在线请求');
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
-  try {
-    const res = await doFetch(url, {
-      signal: ctrl.signal,
-      redirect: 'follow',
-      headers: Object.assign({}, BROWSER_HEADERS, { Referer: base + '/' }, headers || {})
-    });
-    if (!res.ok) {
-      const msg = res.status === 403
-        ? '站点拒绝了请求（HTTP 403）：站点地址可能已更换，或触发了反爬'
-        : res.status === 404 ? '站点返回 HTTP 404：作品页路径可能已变化'
-          : `网站返回 HTTP ${res.status}`;
-      const err = new Error(msg); err.status = res.status; throw err;
-    }
-    return await res.text();
-  } catch (e) {
-    if (e.name === 'AbortError') { const err = new Error('请求超时，请检查网络或代理'); err.status = 408; throw err; }
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
+const CHALLENGE_RE = /Just a moment|cf-challenge|challenge-platform|cf-browser-verification|turnstile|Verifying you are human|Attention Required|安全检查|正在验证/i;
+/** 验证页/错误页绝不能当作品页解析，否则会把别人的名字填进来。 */
+function isChallengePage(html) {
+  return !html || html.length < 500 || CHALLENGE_RE.test(html.slice(0, 8000));
 }
 
-/** 先访问首页建立会话 Cookie；Electron 网络栈会自动带到后续请求，纯 Node 不管理 Cookie 故跳过。 */
+/**
+ * 请求页面 HTML：直连 + 15 秒超时；网络错误最多重试 2 次（1s / 2s 退避）。
+ * HTTP 403/404/429 与安全验证页不重试——重试只会更慢且更容易被风控。
+ */
+async function requestHtml(url, base) {
+  if (typeof doFetch !== 'function') throw siteError('当前运行环境不支持在线请求');
+  let lastErr = null;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    await pace();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const res = await doFetch(url, {
+        signal: ctrl.signal, redirect: 'follow',
+        headers: Object.assign({}, BROWSER_HEADERS, { Referer: base + '/' })
+      });
+      if (res.status === 403 || res.status === 429) {
+        throw siteError(`站点拒绝了请求（HTTP ${res.status}）：可能触发了安全验证或反爬，请在浏览器打开作品页后用剪贴板导入`, res.status);
+      }
+      if (res.status === 404) {
+        const err = new Error('页面不存在（HTTP 404）'); err.status = 404; err.soft = true; throw err;
+      }
+      if (!res.ok) throw siteError(`网站返回 HTTP ${res.status}`, res.status);
+      const html = await res.text();
+      if (isChallengePage(html)) {
+        throw siteError('站点返回的是安全验证页，软件直连拿不到作品页；请在浏览器打开作品页后用剪贴板导入', 403);
+      }
+      return html;
+    } catch (e) {
+      lastErr = e;
+      if (e.name === 'AbortError') lastErr = siteError(`请求超时（${REQUEST_TIMEOUT_MS / 1000} 秒）：站点不可达或网络不通`, 408);
+      // 明确被站点拒绝/页面不存在时，重试没有意义。
+      if ([403, 404, 429].includes(lastErr.status)) throw lastErr;
+      if (attempt < MAX_ATTEMPTS - 1) await sleep(1000 * (attempt + 1));
+    } finally { clearTimeout(timer); }
+  }
+  throw lastErr || siteError('请求失败');
+}
+
+/** 每个站点地址只预热一次：建立 Cookie/会话，失败也不阻断。 */
+const warmedBases = new Set();
 async function warmup(base) {
-  if (!electronFetch || typeof doFetch !== 'function') return;
+  if (warmedBases.has(base) || typeof doFetch !== 'function') return;
+  warmedBases.add(base);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 3000);
   try {
@@ -417,13 +512,12 @@ async function warmup(base) {
       signal: ctrl.signal, redirect: 'follow',
       headers: Object.assign({}, BROWSER_HEADERS, { Referer: base + '/' })
     });
-  } catch (_) { /* 首页不通不代表详情页不通，不阻断 */ }
+  } catch (_) { /* 首页不通不代表详情页不通 */ }
   finally { clearTimeout(timer); }
 }
 
 /** 站点地址可填多个（逗号 / 换行 / 空格分隔）；成功过的地址本次运行内优先，不写盘。 */
 let lastGoodBase = '';
-let onlineBlockedUntil = 0;
 function baseCandidates(settings) {
   const raw = String(settings.metadataBaseUrl || 'https://18comic.vip');
   const list = [...new Set(raw.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)
@@ -437,73 +531,63 @@ async function tryOneBase(raw, base, settings) {
   await warmup(base);
   const idMatch = raw.match(/^(?:JM)?(\d{5,9})$/i);
   const wantId = idMatch ? idMatch[1] : '';
-  let meta = null;
-  let albumReason = '';
   if (wantId) {
     try {
       const html = await requestHtml(base + '/album/' + wantId, base);
-      meta = parse18ComicHtml(html, raw);
+      const meta = parse18ComicHtml(html, raw);
+      if (meta.title || meta.tags.length) return meta;
     } catch (e) {
-      // 404 / 403 / 返回别的作品：记下原因，再用站内搜索按禁漫号精确兜底；其余错误换下一个站点地址。
-      if ([403, 404, 408].includes(e.status)) albumReason = e.message || '';
+      // 404 / 业务错误：记下原因，再用站内搜索按禁漫号精确兜底；其余（站点级）换下一个地址。
+      if (e.soft || e.status === 404) { /* 继续搜索兜底 */ }
       else throw e;
     }
   }
-  if (!meta || (!meta.title && !meta.tags.length)) {
-    const tpl = String(settings.metadataSearchPath || '/search/photos?search_query={code}');
-    const searchUrl = base + (tpl.includes('{code}')
-      ? tpl.replace(/\{code\}/g, encodeURIComponent(raw))
-      : tpl + encodeURIComponent(raw));
-    const searchHtml = await requestHtml(searchUrl, base);
-    const links = [...searchHtml.matchAll(/href=["']\/album\/(\d+)/gi)].map(m => m[1]);
-    // 只有搜索结果里的禁漫号与目标完全一致才认；绝不拿「第一条结果」顶替，那正是失联作品被乱填名字的根源。
-    const hit = wantId ? (links.includes(wantId) ? wantId : '') : (links[0] || '');
-    if (!hit) {
-      throw softError(wantId
-        ? `站点上搜不到禁漫号 ${wantId}（作品可能已下架或失联）${albumReason ? '：' + albumReason : ''}，未填写作品名`
-        : '未找到对应作品，请检查禁漫号或站点地址');
-    }
-    const html = await requestHtml(base + '/album/' + hit, base);
-    meta = parse18ComicHtml(html, wantId || raw);
+  const tpl = String(settings.metadataSearchPath || '/search/photos?search_query={code}');
+  const searchUrl = base + (tpl.includes('{code}')
+    ? tpl.replace(/\{code\}/g, encodeURIComponent(raw))
+    : tpl + encodeURIComponent(raw));
+  const searchHtml = await requestHtml(searchUrl, base);
+  const links = [...searchHtml.matchAll(/href=["']\/album\/(\d+)/gi)].map(m => m[1]);
+  // 只有搜索结果里的禁漫号与目标完全一致才认；绝不拿「第一条结果」顶替，那正是失联作品被乱填名字的根源。
+  const hit = wantId ? (links.includes(wantId) ? wantId : '') : (links[0] || '');
+  if (!hit) {
+    throw softError(wantId
+      ? `站点上搜不到禁漫号 ${wantId}（站点地址或搜索路径可能已变更），未填写作品名`
+      : '未找到对应作品，请检查禁漫号或站点地址');
   }
-  return meta;
+  const html = await requestHtml(base + '/album/' + hit, base);
+  return parse18ComicHtml(html, wantId || raw);
 }
 
 /**
  * 根据禁漫号抓取详情页元数据。默认失败返回 null（添加书库时不影响导入）；
- * strict=true 时抛出可展示的错误，供详情页手动抓取使用。
- * 多个站点地址依次尝试；全部失败后短暂冻结自动抓取，避免批量导入逐部重试卡死。
+ * strict=true 时抛出可展示的错误，供详情页手动抓取与批量抓取使用。
+ * 多个站点地址依次尝试；站点级失败带 siteFailure 标记，供批量抓取熔断整批。
  */
 async function fetchOnline(code, settings = {}, options = {}) {
   if (!options.force && !settings.onlineMetadata) return null;
-  // 站点整体不可达时暂停自动重试；单次手动抓取用 retry:true 绕过，方便改完地址立刻重试。
-  if (!options.retry && Date.now() < onlineBlockedUntil) {
-    if (options.strict) throw new Error('站点暂不可达（连续失败，已暂停自动重试 5 分钟），请在设置里更换站点地址后重试，或粘贴页面 HTML');
-    return null;
-  }
   const raw = String(code || '').trim();
   if (!raw) {
     if (options.strict) throw new Error('缺少禁漫号');
     return null;
   }
   const errors = [];
-  let hard = false;
+  let siteFailure = false;
   for (const base of baseCandidates(settings)) {
     try {
       const meta = await tryOneBase(raw, base, settings);
-      if (meta && (meta.title || meta.tags.length)) { lastGoodBase = base; onlineBlockedUntil = 0; return meta; }
-      errors.push(base + '：未解析到作品信息'); hard = true;
+      if (meta && (meta.title || meta.tags.length)) { lastGoodBase = base; return meta; }
+      errors.push(base + '：未解析到作品信息（页面结构可能已改版）');
+      siteFailure = true;
     } catch (e) {
       errors.push(base + '：' + (e.message || '请求失败'));
-      if (!e.soft) hard = true;
+      if (!e.soft) siteFailure = true;
     }
   }
-  // 只有站点级失败才冻结；单个禁漫号搜不到属于业务错误，不应阻断整批批量抓取。
-  if (hard) onlineBlockedUntil = Date.now() + 5 * 60 * 1000;
   if (options.strict) {
     const err = new Error(errors.join('；') + '。可在设置里更换站点地址，或粘贴页面 HTML 提取');
-    // 明确区分「站点整体不可达」与「单个禁漫号搜不到」，供批量抓取决定是否熔断。
-    err.siteFailure = hard;
+    // 区分「站点整体不可达」与「单个禁漫号搜不到」，供批量抓取决定是否中止整批。
+    err.siteFailure = siteFailure;
     throw err;
   }
   return null;
@@ -519,4 +603,4 @@ async function enrich(comic, options = {}) {
   return comic;
 }
 
-module.exports = { parseMetadataHtml, parse18ComicHtml, comicFromEntry, applyMetadata, enrich, fetchOnline, decodeEntities, pickTitle, isSiteName, cleanTitle };
+module.exports = { parseMetadataHtml, parse18ComicHtml, comicFromEntry, applyMetadata, enrich, fetchOnline, decodeEntities, pickTitle, isSiteName, cleanTitle, guessAlbumId };
