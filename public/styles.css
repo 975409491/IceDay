@@ -160,6 +160,25 @@ svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .delete-bar .sel-count b{font-size:13px}
 .select-mode .content,.select-mode{user-select:none}
 /* ---------- recycle bin view ---------- */
+.bm-pages{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.bm-page{border:1px solid #ddd;border-radius:3px;padding:6px 10px;font-size:12px;color:#666;background:#fff}
+.bm-page:hover{border-color:var(--accent);color:var(--accent)}
+.bm-page.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.bm-form label{display:block;font-size:12px;color:#888;margin-bottom:6px}
+.bm-form textarea{width:100%;min-height:76px;border:1px solid #ddd;border-radius:3px;padding:8px 10px;font-size:13px;outline:none;resize:vertical}
+.bm-form textarea:focus{border-color:var(--accent)}
+.bookmark-list{display:flex;flex-direction:column;gap:8px}
+.bm-row{display:flex;align-items:center;gap:12px;border:1px solid var(--line2);border-radius:3px;padding:10px 12px;background:#fff}
+.bm-thumb{width:56px;height:76px;flex-shrink:0;border-radius:2px;overflow:hidden;background:#f2f2f2}
+.bm-thumb img{width:100%;height:100%;object-fit:cover}
+.bm-thumb .bm-none{display:flex;align-items:center;justify-content:center;width:100%;height:100%;font-size:10px;color:#aaa;text-align:center;padding:4px;line-height:1.4}
+.bm-info{flex:1;min-width:180px}
+.bm-title{font-size:13px;color:#555}
+.bm-page-badge{font-size:11px;color:#a8642c;background:#fff2e7;border:1px solid #ffd9ba;border-radius:2px;padding:1px 6px;margin-left:8px}
+.bm-reason{font-size:12px;color:#666;margin-top:5px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
+.bm-reason.none{color:#bbb}
+.bm-meta{font-size:11px;color:#aaa;margin-top:4px}
+.bm-lost{font-size:11px;color:#d9534f;margin-top:4px}
 .recycle-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fff8f5;border:1px solid #f2d5c8;border-radius:3px;padding:10px 12px;margin-bottom:18px;font-size:12px;color:#777;line-height:1.7}
 .recycle-bar>span:first-child{max-width:640px}
 .recycle-bar .spacer{flex:1}
@@ -205,7 +224,7 @@ body.card-dragging .nav-subs-favorites{background:var(--accent-soft);border-radi
 .info-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;font-size:12px;color:#999;margin-top:10px}
 
 /* ---------- modal ---------- */
-.overlay{position:fixed;inset:0;background:rgba(0,0,0,.34);z-index:50;display:flex;align-items:flex-start;justify-content:center;padding:8vh 20px 20px;overflow:auto}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.34);z-index:150;display:flex;align-items:flex-start;justify-content:center;padding:8vh 20px 20px;overflow:auto}
 .modal{background:#fff;border-radius:6px;box-shadow:0 12px 44px rgba(0,0,0,.22);width:min(760px,100%);max-height:84vh;display:flex;flex-direction:column;animation:pop .16s ease-out}
 @keyframes pop{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
 .modal.small{width:min(420px,100%)}
